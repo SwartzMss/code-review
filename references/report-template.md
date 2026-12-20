@@ -1,10 +1,15 @@
 # 候选结果与报告
 
-候选 JSON 包含 `findings` 数组，允许为空。MR 审查填写 `"mode": "diff"` 与实际审查过的 `reviewed_files`。重命名填写新路径，删除填写旧路径。
+候选 JSON 包含 `findings` 数组，允许为空。MR 审查填写 `"mode": "diff"` 与实际审查过的 `reviewed_files`。重命名填写新路径，删除填写旧路径。将 `diff` 中的三个占位值替换为本次 `.review/diff.json` 中对应字段的完整原值。缺少绑定或任何字段不匹配时，校验会报错。
 
 ```json
 {
   "mode": "diff",
+  "diff": {
+    "base": "<diff.json 的 base>",
+    "head": "<diff.json 的 head>",
+    "diff_id": "<diff.json 的 diff_id>"
+  },
   "reviewed_files": ["src/totals.py"],
   "summary": "核对了合计函数以及调用方",
   "findings": [
@@ -46,4 +51,6 @@
 - MR 候选必须给出 `change_reason`，且证据中至少有一个依据落在增删行上。确认是重命名或文件模式改变引发的回归时，可在相应证据中填写 `"change_kind": "path"` 或 `"change_kind": "mode"`。归因默认为 `introduced`，存量问题可省略或标为 `preexisting`，待确认的候选标为 `uncertain`。
 - `full` 可提供 `scope` 和 `reviewed_units`，证据使用当前检出文件，省略 `side`、`attribution` 与 `change_reason`。
 
-MR 的校验结果带有 base/head、覆盖统计、合入建议，以及每条发现的 `diff_scope`。值为 `changed` 时主证据就是变更依据，为 `related` 时主证据位于受影响的位置。SARIF 中的旧侧位置使用 `%BASE%` 和对应的 `gitCommit` 属性。
+MR 的校验结果包含 `diff.coverage`，`status` 为 `complete`（完整）、`partial`（部分）、`unreviewed`（尚无文件完成审查）或 `no_changes`（无变更）。Markdown 和 SARIF 都带覆盖状态、文件计数和独立的合入建议。
+
+每条 MR 发现的 `diff_scope` 为 `changed` 时，主证据就是变更依据，为 `related` 时，主证据位于受影响的位置。同批次按内容指纹和主证据位置去重。SARIF 中的旧侧位置使用 `%BASE%` 和对应的 `gitCommit` 属性。

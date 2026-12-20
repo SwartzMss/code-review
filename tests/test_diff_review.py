@@ -11,6 +11,7 @@ SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import diff_context
+import render_report
 import verify_findings
 
 
@@ -48,6 +49,10 @@ class TestDiffReview(unittest.TestCase):
         return {"file": file, "start_line": line, "end_line": line, "snippet": snippet, "side": side}
 
     @staticmethod
+    def diff_binding(context: dict) -> dict:
+        return {key: context[key] for key in ("base", "head", "diff_id")}
+
+    @staticmethod
     def candidate(evidence: list[dict], **overrides: object) -> dict:
         return {
             "title": "Order calculation regresses",
@@ -80,6 +85,7 @@ class TestDiffReview(unittest.TestCase):
         self.write("totals.py", "unrelated worktree contents\n")
         self.write(".review/candidates.json", json.dumps({
             "mode": "diff",
+            "diff": self.diff_binding(context),
             "reviewed_files": ["totals.py", "defaults.py"],
             "findings": [self.candidate([
                 self.evidence("totals.py", 2, "    if not items: return 0", "old"),
@@ -122,6 +128,7 @@ class TestDiffReview(unittest.TestCase):
         ])
         wrong = self.candidate([self.evidence("old name.py", 3, "discount = 0")])
         result = verify_findings.verify_payload(self.repo, {
+            "diff": self.diff_binding(context),
             "findings": [candidate, wrong, self.candidate([renamed_path])],
         }, diff_context=context)
         self.assertEqual(result["stats"]["verified_count"], 2)
@@ -143,6 +150,7 @@ class TestDiffReview(unittest.TestCase):
         preexisting = self.candidate([caller], attribution="preexisting")
         partial = self.candidate([caller, {**changed, "end_line": 2}])
         result = verify_findings.verify_payload(self.repo, {
+            "diff": self.diff_binding(context),
             "findings": [attributed, unanchored, preexisting, partial], "reviewed_files": ["calc.py"],
         }, diff_context=context)
         self.assertEqual(result["verdict"], "request_changes")
@@ -166,15 +174,85 @@ class TestDiffReview(unittest.TestCase):
         context = diff_context.build_context(self.repo, target, head)
         self.assertEqual(context["base"], base)
         self.assertEqual([item["new_path"] for item in context["files"]], ["shared.txt"])
-        payload = {"findings": []}
-        self.assertEqual(verify_findings.verify_payload(self.repo, payload, diff_context=context)["verdict"], "comment")
+        payload = {"findings": [], "diff": self.diff_binding(context)}
+        result = verify_findings.verify_payload(self.repo, payload, diff_context=context)
+        self.assertEqual(result["verdict"], "comment")
+        self.assertEqual(result["diff"]["coverage"]["status"], "unreviewed")
         payload["reviewed_files"] = ["shared.txt"]
-        self.assertEqual(verify_findings.verify_payload(self.repo, payload, diff_context=context)["verdict"], "approve")
+        result = verify_findings.verify_payload(self.repo, payload, diff_context=context)
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["diff"]["coverage"]["status"], "complete")
+        self.assertIn("全部覆盖", render_report.render_markdown(result))
+        empty = diff_context.build_context(self.repo, head, head)
+        result = verify_findings.verify_payload(self.repo, {
+            "findings": [], "diff": self.diff_binding(empty),
+        }, diff_context=empty)
+        self.assertEqual(result["diff"]["coverage"]["status"], "no_changes")
 
         (self.repo / "asset.bin").write_bytes(b"\0binary")
         self.commit("include binary")
         context = diff_context.build_context(self.repo, target)
+        payload["diff"] = self.diff_binding(context)
         payload["reviewed_files"].append("asset.bin")
         result = verify_findings.verify_payload(self.repo, payload, diff_context=context)
         self.assertEqual(result["verdict"], "comment")
         self.assertEqual(result["diff"]["skipped_files"], [{"file": "asset.bin", "reason": "binary"}])
+        self.assertEqual(result["diff"]["coverage"], {
+            "status": "partial", "reviewed_count": 1, "skipped_count": 1, "unreviewed_count": 0,
+        })
+        markdown = render_report.render_markdown(result)
+        self.assertIn("部分覆盖（已审查 1/2", markdown)
+        self.assertIn("已审查范围内未发现", markdown)
+        run, = json.loads(render_report.render_sarif(result))["runs"]
+        self.assertEqual(run["results"], [])
+        self.assertEqual(run["properties"]["diff"]["coverage"], result["diff"]["coverage"])
+        notice, = run["invocations"][0]["toolExecutionNotifications"]
+        self.assertIn("部分覆盖", notice["message"]["text"])
+
+    def test_coverage_cannot_be_reused_after_push_to_same_file(self) -> None:
+        self.write("math_ops.py", "def a():\n    return 0\n\ndef b():\n    return 0\n")
+        base = self.commit("base")
+        self.write("math_ops.py", "def a():\n    return 1\n\ndef b():\n    return 0\n")
+        self.commit("change a")
+        earlier = diff_context.build_context(self.repo, base)
+        payload = {
+            "mode": "diff",
+            "diff": self.diff_binding(earlier),
+            "reviewed_files": ["math_ops.py"],
+            "findings": [],
+        }
+        self.assertEqual(verify_findings.verify_payload(self.repo, payload, diff_context=earlier)["verdict"], "approve")
+
+        self.write("math_ops.py", "def a():\n    return 1\n\ndef b():\n    return 1\n")
+        self.commit("change b too")
+        later = diff_context.build_context(self.repo, base)
+        with self.assertRaisesRegex(ValueError, "Candidates.*diff"):
+            verify_findings.verify_payload(self.repo, payload, diff_context=later)
+        payload["diff"] = self.diff_binding(later)
+        payload["diff"]["diff_id"] = earlier["diff_id"]
+        with self.assertRaisesRegex(ValueError, "Candidates.*diff"):
+            verify_findings.verify_payload(self.repo, payload, diff_context=later)
+        del payload["diff"]
+        with self.assertRaisesRegex(ValueError, "Candidates.*diff"):
+            verify_findings.verify_payload(self.repo, payload, diff_context=later)
+
+    def test_identical_snippets_at_distinct_changed_locations_survive(self) -> None:
+        self.write("math_ops.py", "def a():\n    return 0\n\ndef b():\n    return 0\n")
+        base = self.commit("base")
+        self.write("math_ops.py", "def a():\n    return 1\n\ndef b():\n    return 1\n")
+        self.commit("change both functions")
+        context = diff_context.build_context(self.repo, base)
+        first = self.candidate([self.evidence("math_ops.py", 2, "    return 1")])
+        second = self.candidate([self.evidence("math_ops.py", 5, "    return 1")])
+        duplicate = {**first, "confidence": 0.99}
+        result = verify_findings.verify_payload(self.repo, {
+            "diff": self.diff_binding(context),
+            "reviewed_files": ["math_ops.py"],
+            "findings": [first, second, duplicate],
+        }, diff_context=context)
+        self.assertEqual(result["stats"]["duplicate_count"], 1)
+        self.assertEqual([finding["evidence"][0]["start_line"] for finding in result["findings"]], [2, 5])
+        self.assertEqual(result["findings"][0]["confidence"], 0.99)
+        self.assertEqual(result["findings"][0]["fingerprint"], result["findings"][1]["fingerprint"])
+        sarif_results = json.loads(render_report.render_sarif(result))["runs"][0]["results"]
+        self.assertNotEqual(sarif_results[0]["partialFingerprints"], sarif_results[1]["partialFingerprints"])

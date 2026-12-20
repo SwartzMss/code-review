@@ -20,7 +20,7 @@ python scripts/diff_context.py --repo . --base origin/main --head HEAD --out .re
 
 默认以目标和源提交的 merge base 为旧侧。已从平台取得准确的 diff 基准时，使用 `--base <diff-base-sha> --head <source-sha> --exact-base`。当前入口使用 Git 提交范围，适合 MR/PR 和已提交的分支比较。
 
-Agent 读取 diff 和固定提交里的上下游代码，按 [候选结果格式](references/report-template.md) 写入 `.review/candidates.json`，再运行以下命令。
+Agent 读取 diff 和固定提交里的上下游代码，按 [候选结果格式](references/report-template.md) 写入 `.review/candidates.json`，并将本次 diff 的 `base`、`head` 和 `diff_id` 写入候选文件的 `diff` 对象。更新提交后需要重新生成审查记录。两种报告都包含覆盖状态和合入建议。
 
 ```bash
 python scripts/verify_findings.py --repo . --input .review/candidates.json --diff-context .review/diff.json --out .review/verified.json

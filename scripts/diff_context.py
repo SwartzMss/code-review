@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -125,14 +126,16 @@ def build_context(repo: Path, base: str, head: str = "HEAD", *, exact_base: bool
         item["skipped"] = skipped
         item["patch"] = None if skipped else file_patch.decode("utf-8", errors="replace")
 
-    return {
+    comparison = {
         "base": base_commit,
         "head": head_commit,
-        "target": target,
         "files": files,
         "additions": sum(item["additions"] for item in files),
         "deletions": sum(item["deletions"] for item in files),
     }
+    # The target ref can move independently of the actual comparison.
+    canonical = json.dumps(comparison, sort_keys=True, separators=(",", ":"))
+    return {**comparison, "target": target, "diff_id": hashlib.sha256(canonical.encode("utf-8")).hexdigest()}
 
 
 def main(argv: list[str] | None = None) -> int:

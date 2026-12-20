@@ -28,6 +28,7 @@ VALID_SOURCES = {"agent", "static", "arch"}
 VALID_CATEGORIES = {"logic", "security", "concurrency", "perf", "arch", "spec", "static"}
 VALID_SEVERITIES = {"critical", "high", "medium", "low"}
 SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+DIFF_ID_FIELDS = ("base", "head", "diff_id")
 
 
 def normalize_ws(text: str) -> str:
@@ -244,20 +245,67 @@ def validate_finding(
 
 
 def dedup_findings(findings: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
-    best_by_key: dict[str, dict[str, Any]] = {}
+    best_by_key: dict[tuple[str, str, str, int, int], dict[str, Any]] = {}
     duplicates = 0
     for f in findings:
-        fp = f["fingerprint"]
-        if fp not in best_by_key:
-            best_by_key[fp] = f
+        primary = f["evidence"][0]
+        key = (
+            f["fingerprint"], primary.get("side", ""), primary["file"],
+            primary["start_line"], primary["end_line"],
+        )
+        if key not in best_by_key:
+            best_by_key[key] = f
             continue
         duplicates += 1
-        prev = best_by_key[fp]
+        prev = best_by_key[key]
         cur_score = (SEVERITY_RANK[f["severity"]], -f["confidence"], -len(f["evidence"]))
         prev_score = (SEVERITY_RANK[prev["severity"]], -prev["confidence"], -len(prev["evidence"]))
         if cur_score < prev_score:
-            best_by_key[fp] = f
+            best_by_key[key] = f
     return list(best_by_key.values()), duplicates
+
+
+def summarize_diff_coverage(context: dict[str, Any], candidates: dict[str, Any]) -> dict[str, Any]:
+    identity = {field: context[field] for field in DIFF_ID_FIELDS}
+    if candidates.get("diff") != identity:
+        raise ValueError("Candidates must match the diff context's base, head and diff_id. Review that diff before verifying.")
+
+    files = context["files"]
+    paths = {item["new_path"] or item["old_path"] for item in files}
+    reviewed = candidates.get("reviewed_files", [])
+    if not isinstance(reviewed, list) or any(not isinstance(path, str) or path not in paths for path in reviewed):
+        raise ValueError("reviewed_files must list changed paths (old paths for deletions).")
+    skipped = [
+        {"file": item["new_path"] or item["old_path"], "reason": item["skipped"]}
+        for item in files if item["skipped"]
+    ]
+    eligible = paths - {item["file"] for item in skipped}
+    reviewed_paths = eligible.intersection(reviewed)
+    unreviewed = sorted(eligible - reviewed_paths)
+
+    if not files:
+        status = "no_changes"
+    elif not skipped and not unreviewed:
+        status = "complete"
+    elif reviewed_paths:
+        status = "partial"
+    else:
+        status = "unreviewed"
+
+    return {
+        **identity,
+        "file_count": len(files),
+        "additions": context["additions"],
+        "deletions": context["deletions"],
+        "skipped_files": skipped,
+        "unreviewed_files": unreviewed,
+        "coverage": {
+            "status": status,
+            "reviewed_count": len(reviewed_paths),
+            "skipped_count": len(skipped),
+            "unreviewed_count": len(unreviewed),
+        },
+    }
 
 
 def verify_payload(
@@ -282,6 +330,7 @@ def verify_payload(
     if meta.get("mode", mode) != mode:
         raise ValueError("Use --diff-context for diff mode, or omit it for full mode.")
 
+    diff_summary = summarize_diff_coverage(diff_context, meta) if diff_context is not None else None
     diff = DiffEvidence(repo, diff_context) if diff_context is not None else None
     valid: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
@@ -340,34 +389,16 @@ def verify_payload(
         "findings": deduped,
         "rejected": rejected,
     }
-    if diff_context is not None:
-        files = diff_context["files"]
-        paths = {item["new_path"] or item["old_path"] for item in files}
-        reviewed = meta.get("reviewed_files", [])
-        if not isinstance(reviewed, list) or any(not isinstance(path, str) or path not in paths for path in reviewed):
-            raise ValueError("reviewed_files must list changed paths (old paths for deletions).")
-        skipped = [
-            {"file": item["new_path"] or item["old_path"], "reason": item["skipped"]}
-            for item in files if item["skipped"]
-        ]
-        unreviewed = sorted(paths - set(reviewed) - {item["file"] for item in skipped})
+    if diff_summary is not None:
         if counts["critical"] or counts["high"]:
             verdict = "request_changes"
-        elif deduped or rejected or skipped or unreviewed:
+        elif deduped or rejected or diff_summary["coverage"]["status"] in {"partial", "unreviewed"}:
             verdict = "comment"
         else:
             verdict = "approve"
         result["verdict"] = verdict
         result["stats"]["preexisting_count"] = preexisting
-        result["diff"] = {
-            "base": diff_context["base"],
-            "head": diff_context["head"],
-            "file_count": len(files),
-            "additions": diff_context["additions"],
-            "deletions": diff_context["deletions"],
-            "skipped_files": skipped,
-            "unreviewed_files": unreviewed,
-        }
+        result["diff"] = diff_summary
     return result
 
 

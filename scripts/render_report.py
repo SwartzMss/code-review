@@ -10,6 +10,7 @@ import argparse
 import json
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -28,6 +29,21 @@ SEVERITY_BADGE = {
     "low": "LOW",
 }
 
+COVERAGE_LABEL = {
+    "complete": "全部覆盖",
+    "partial": "部分覆盖",
+    "unreviewed": "尚无文件完成审查",
+    "no_changes": "无变更",
+}
+INCOMPLETE_COVERAGE = {"partial", "unreviewed"}
+
+
+def coverage_message(coverage: dict[str, Any], file_count: int) -> str:
+    return (
+        f"{COVERAGE_LABEL[coverage['status']]}（已审查 {coverage['reviewed_count']}/{file_count}，"
+        f"跳过 {coverage['skipped_count']}，待审查 {coverage['unreviewed_count']}）"
+    )
+
 
 def render_markdown(data: dict[str, Any]) -> str:
     stats = data.get("stats") or {}
@@ -45,13 +61,16 @@ def render_markdown(data: dict[str, Any]) -> str:
         f"| 已校验发现 | **{stats.get('verified_count', len(findings))}** (Critical: {sev.get('critical', 0)}, High: {sev.get('high', 0)}, Medium: {sev.get('medium', 0)}, Low: {sev.get('low', 0)}) |",
         f"| 校验过滤 | 驳回 {stats.get('rejected_count', 0)} / 去重 {stats.get('duplicate_count', 0)} |",
     ]
-    diff = data.get("diff")
+    diff = data.get("diff") or {}
+    coverage = diff.get("coverage") or {}
     if diff:
         lines.extend([
             f"| 合入建议 | `{data['verdict']}` |",
             f"| 比较提交 | `{diff['base'][:12]}` → `{diff['head'][:12]}` |",
             f"| 变更 | {diff['file_count']} 个文件，+{diff['additions']} / -{diff['deletions']}（可统计的文本行） |",
         ])
+        if coverage:
+            lines.append(f"| 审查覆盖 | {coverage_message(coverage, diff['file_count'])} |")
         if diff["skipped_files"] or diff["unreviewed_files"]:
             lines.extend(["", "## 覆盖范围", ""])
             for item in diff["skipped_files"]:
@@ -79,7 +98,11 @@ def render_markdown(data: dict[str, Any]) -> str:
         lines.extend(["", "## 摘要", "", summary])
 
     lines.extend(["", "## 问题清单", ""])
-    if not findings:
+    if not findings and coverage.get("status") == "unreviewed":
+        lines.append("尚无完成审查的文件，当前没有已校验发现。")
+    elif not findings and coverage.get("status") == "partial":
+        lines.append("已审查范围内未发现达到置信度阈值的有效问题。")
+    elif not findings:
         lines.append("未发现达到置信度阈值的有效问题。")
     else:
         for idx, f in enumerate(findings, start=1):
@@ -153,6 +176,8 @@ def sarif_location(ev: dict[str, Any], diff: dict[str, Any]) -> dict[str, Any]:
 
 def render_sarif(data: dict[str, Any]) -> str:
     findings = data.get("findings") or []
+    diff = data.get("diff") or {}
+    fingerprint_counts = Counter(f.get("fingerprint", "") for f in findings)
     rules_map: dict[str, dict[str, Any]] = {}
     results: list[dict[str, Any]] = []
 
@@ -165,7 +190,6 @@ def render_sarif(data: dict[str, Any]) -> str:
                 "defaultConfiguration": {"level": SARIF_LEVEL.get(f.get("severity", "medium"), "warning")},
             }
         evidence = f.get("evidence") or []
-        diff = data.get("diff") or {}
         locations = [sarif_location(evidence[0], diff)]
         related_locations = [
             {
@@ -181,12 +205,19 @@ def render_sarif(data: dict[str, Any]) -> str:
             f"触发路径: {f['trigger_path']}\n"
             f"修复建议: {f['suggestion']}"
         )
+        fingerprint = f.get("fingerprint", "")
+        sarif_fingerprint = fingerprint
+        if fingerprint_counts[fingerprint] > 1:
+            primary = evidence[0]
+            path = quote(primary["file"], safe="/")
+            side = primary.get("side", "")
+            sarif_fingerprint = f"{fingerprint}:{side}:{path}:{primary['start_line']}:{primary['end_line']}"
         res: dict[str, Any] = {
             "ruleId": rule_id,
             "level": SARIF_LEVEL.get(f.get("severity", "medium"), "warning"),
             "message": {"text": msg_text},
             "locations": locations,
-            "partialFingerprints": {"codeReviewFingerprint": f.get("fingerprint", "")},
+            "partialFingerprints": {"codeReviewFingerprint": sarif_fingerprint},
             "properties": {
                 "severity": f.get("severity"),
                 "category": f.get("category"),
@@ -218,8 +249,18 @@ def render_sarif(data: dict[str, Any]) -> str:
             }
         ],
     }
-    if data.get("diff"):
-        sarif["runs"][0]["properties"] = {"verdict": data["verdict"], "diff": data["diff"]}
+    if diff:
+        run = sarif["runs"][0]
+        run["properties"] = {"verdict": data["verdict"], "diff": diff}
+        coverage = diff.get("coverage") or {}
+        if coverage.get("status") in INCOMPLETE_COVERAGE:
+            run["invocations"] = [{
+                "executionSuccessful": True,
+                "toolExecutionNotifications": [{
+                    "level": "warning",
+                    "message": {"text": coverage_message(coverage, diff["file_count"])},
+                }],
+            }]
     return json.dumps(sarif, ensure_ascii=False, indent=2) + "\n"
 
 
