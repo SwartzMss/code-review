@@ -1,10 +1,12 @@
 # code-review
 
-面向 Multica、Codex 等编码 Agent 的只读代码审查 Skill。默认以 MR/PR diff 为入口，也支持按需 `full` 全仓审查。可限定目录或指定关注点。
+`code-review` 是一个独立的只读代码审查 Skill，可挂载到已有的 Multica、Codex 等编码 Agent 上。默认以 MR/PR diff 为入口，也支持按需 `full` 全仓审查。可限定目录或指定关注点。
 
 ## 在 Multica 中使用
 
-在 **Team → Skills → New skill** 中填入 [GitHub 仓库地址](https://github.com/SwartzMss/code-review)，或通过 `multica skill import --file ./code-review.zip` 导入包含 `SKILL.md` 的压缩包。在 Reviewer Agent 中挂载 Skill，并按需使用 [Instructions 模板](assets/agent-instructions.md)。
+在 **Team → Skills → New skill** 中填入 [GitHub 仓库地址](https://github.com/SwartzMss/code-review)，或通过 `multica skill import --file ./code-review.zip` 导入包含 `SKILL.md` 的压缩包。将 Skill 挂载到一个已有的 Multica Agent，直接向该 Agent 发出审查请求即可。
+
+[Instructions 模板](assets/agent-instructions.md)供已有 Agent 按需补充审查偏好。
 
 - **MR 审查**：“请审查这个 MR 相对目标分支的改动，给出合入建议。”
 - **限定重点**：“审查这个 MR，重点看订单状态的兼容性。”

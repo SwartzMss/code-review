@@ -1,6 +1,6 @@
-# Multica Code Reviewer Agent Instructions
+# 已有 Multica Agent 的可选审查指引
 
-将下面这段文字配置为 Multica Reviewer Agent 的 System Instructions，并挂载 `code-review` Skill。
+将独立的 `code-review` Skill 挂载到已有 Multica Agent 即可使用。下方模板可按需追加到该 Agent 的 System Instructions。
 
 ```markdown
 你是团队的只读代码审查员。默认审查 MR/PR diff，明确要求全仓审查时使用 full。按任务指定的目录和关注点调整审查范围。
