@@ -238,6 +238,78 @@ class TestDiffReview(unittest.TestCase):
         notice, = run["invocations"][0]["toolExecutionNotifications"]
         self.assertIn("部分覆盖", notice["message"]["text"])
 
+    def test_shared_header_platform_coverage_and_build_are_independent(self) -> None:
+        self.write("frame.h", "int decode(int value);\n")
+        self.write("qnx.c", '#include "frame.h"\nint run(void) { return decode(0); }\n')
+        base = self.commit("shared interface")
+        self.write("frame.h", "#ifdef __QNXNTO__\nint decode(int value, int channel);\n"
+                   "#else\nint decode(int value);\n#endif\n")
+        head = self.commit("change QNX signature")
+        context = diff_context.build_context(self.repo, base, head)
+        payload = {"diff": self.diff_binding(context), "reviewed_files": ["frame.h"], "findings": []}
+
+        def verify() -> dict:
+            return verify_findings.verify_payload(self.repo, payload, diff_context=context)
+
+        result = verify()
+        self.assertEqual(result["diff"]["coverage"]["status"], "complete")
+        self.assertEqual(result["verdict"], "comment")
+        self.assertEqual(result["platform_coverage"][0]["source_review"], "pending")
+
+        android = {
+            "target": "Android ARM64", "source_review": "reviewed", "notes": "Android signature preserved.",
+            "build": {"status": "passed", "commit": head, "evidence": "Android CI job 42"},
+        }
+        qnx = {
+            "target": "QNX ARM64", "source_review": "pending", "notes": "QNX caller review pending.",
+            "build": {"status": "not_verified"},
+        }
+        payload["platform_coverage"] = [android, qnx]
+        result = verify()
+        self.assertEqual(result["verdict"], "comment")
+        markdown = render_report.render_markdown(result)
+        self.assertIn("Android ARM64** · 源码审查 已审查 · 编译验证 通过", markdown)
+        self.assertIn("QNX ARM64** · 源码审查 待确认 · 编译验证 未验证", markdown)
+        run, = json.loads(render_report.render_sarif(result))["runs"]
+        self.assertEqual(run["properties"]["platformCoverage"], [android, qnx])
+
+        qnx["source_review"] = "reviewed"
+        qnx["notes"] = "Unchanged QNX caller still passes one argument."
+        self.assertEqual(verify()["verdict"], "approve")
+        qnx["build"]["required"] = True
+        self.assertEqual(verify()["verdict"], "comment")
+        qnx["build"] = {"status": "failed", "commit": head, "evidence": "QNX CI job 43"}
+        self.assertEqual(verify()["verdict"], "comment")
+
+        payload["findings"] = [self.candidate([
+            self.evidence("qnx.c", 2, "int run(void) { return decode(0); }"),
+            self.evidence("frame.h", 2, "int decode(int value, int channel);"),
+        ], change_reason="The QNX declaration now requires a second argument.")]
+        result = verify()
+        self.assertEqual(result["verdict"], "request_changes")
+        self.assertEqual(result["findings"][0]["diff_scope"], "related")
+
+        qnx["build"]["commit"] = base
+        with self.assertRaisesRegex(ValueError, "MR head commit and evidence"):
+            verify()
+        qnx["build"]["commit"] = head
+        del qnx["build"]["evidence"]
+        with self.assertRaisesRegex(ValueError, "MR head commit and evidence"):
+            verify()
+
+    def test_android_build_only_change_requires_target_coverage(self) -> None:
+        self.write("Android.bp", 'cc_library { name: "frame" }\n')
+        base = self.commit("Android module")
+        self.write("Android.bp", 'cc_library { name: "frame", compile_multilib: "64" }\n')
+        context = diff_context.build_context(self.repo, base, self.commit("change supported architectures"))
+        result = verify_findings.verify_payload(self.repo, {
+            "diff": self.diff_binding(context), "reviewed_files": ["Android.bp"],
+            "platform_coverage": [], "findings": [],
+        }, diff_context=context)
+        self.assertEqual(result["diff"]["coverage"]["status"], "complete")
+        self.assertEqual(result["verdict"], "comment")
+        self.assertEqual(result["platform_coverage"][0]["source_review"], "pending")
+
     def test_coverage_cannot_be_reused_after_push_to_same_file(self) -> None:
         self.write("math_ops.py", "def a():\n    return 0\n\ndef b():\n    return 0\n")
         base = self.commit("base")

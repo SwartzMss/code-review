@@ -61,3 +61,27 @@
 MR 的校验结果包含 `diff.coverage`，`status` 为 `complete`（完整）、`partial`（部分）、`unreviewed`（尚无文件完成审查）或 `no_changes`（无变更）。Markdown 和 SARIF 都带覆盖状态、文件计数和独立的合入建议。
 
 每条 MR 发现的 `diff_scope` 为 `changed` 时，主证据就是变更依据，为 `related` 时，主证据位于受影响的位置。同批次按内容指纹和主证据位置去重。SARIF 中的旧侧位置使用 `%BASE%` 和对应的 `gitCommit` 属性。
+
+涉及 C/C++、原生构建或产品配置的 MR 按实际受影响目标填写 `platform_coverage`。Markdown 显示平台明细，SARIF 写入 `properties.platformCoverage`。
+
+```json
+"platform_coverage": [
+  {
+    "target": "QNX ARM64",
+    "source_review": "reviewed",
+    "notes": "按 qnx/common.mk 核对 QNX 条件分支以及原有调用方。",
+    "build": {"status": "not_verified"}
+  },
+  {
+    "target": "Android ARM64",
+    "source_review": "pending",
+    "notes": "产品配置尚未确认适用的 Android.bp 分支。",
+    "build": {"status": "not_verified"}
+  }
+]
+```
+
+- `target` 填可区分的构建目标。平台未确定时填写待确认条目，状态用 `pending`。
+- `source_review` 可为 `reviewed` 或 `pending`，`notes` 说明判断依据、核对范围或缺口。
+- `build.status` 可为 `not_verified`、`passed` 或 `failed`。后两者需填写与 MR head 相同的完整 `build.commit` 及 `build.evidence`（可核对的 CI 作业链接或结果出处）。项目明确要求编译验证时填写 `build.required: true`，并在项目规范记录要求。校验器检查记录结构及 SHA，实际目标和 CI 状态由审查者核对。
+- C/C++、常见原生构建和 AIDL 文件变更缺少目标记录时，校验器会补待确认项。源码待确认、编译失败或缺少强制编译验证时，完整的文件覆盖也只能给出 `comment`，高严重度发现仍给出 `request_changes`。

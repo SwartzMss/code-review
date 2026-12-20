@@ -32,6 +32,8 @@ python scripts/render_report.py --input .review/verified.json --format sarif --o
 
 删除行使用旧提交的路径和行号。重命名保留两侧路径。若未改动的调用方因本次变更而回归，报告可把调用方放在首条证据，并附上导致回归的变更。校验会核对证据原文和改动位置，归因由 Agent 判断。二进制、子模块或超过 128 KiB 的单文件 patch 会列入覆盖限制。合入建议只出现在报告里。
 
+嵌入式 C/C++ MR 会根据变更及构建配置识别受影响的目标，按需使用 QNX、Android Native 和 T-Box 规则。报告独立记录各目标的源码审查和编译验证状态。详见 [平台识别方法](references/platform-detection.md)。
+
 ## 全仓审查
 
 ```bash

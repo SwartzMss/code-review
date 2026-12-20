@@ -5,7 +5,7 @@ license: MIT
 compatibility: Python 3.10+ and Git. Bundled Python scripts use only the standard library.
 metadata:
   author: SwartzMss
-  version: "0.2.0"
+  version: "0.3.0"
 ---
 
 # Code Review Skill
@@ -32,6 +32,7 @@ python "<SKILL_DIR>/scripts/diff_context.py" --repo "<REPO>" --base "<TARGET_OR_
 
 - 按 [项目规范查找方法](references/project-standards.md) 从 diff 基准提交读取适用的仓库级和目录级规范。记录实际采用的文件及约定。根据变更选读 [通用审查规则](references/)。
 - 从 `.review/diff.json` 读取文件变更、旧侧和新侧行区间、patch 及跳过原因。可按模块分批审查，大 patch 可用固定 SHA 手动分片核对，并在报告中说明脚本的覆盖限制。
+- C/C++、平台构建或产品配置有变动时，按 [平台识别方法](references/platform-detection.md) 从 MR 范围和构建配置确定受影响的目标，加载适用的嵌入式 C/C++、QNX、Android Native 和 T-Box 规则。对比条件编译和未改动的调用方。按目标填写 `platform_coverage` 的源码审查及编译验证状态。默认读取同目标、同源提交的既有 CI 结果。没有可核对结果时标为未验证。
 - 默认检查功能回归、兼容性、配置默认值与失败处理、相关测试覆盖。把缩进、换行等纯格式问题交给 lint 或格式工具。
 - 用固定版本的源码补足上下文（如 `git show <head>:src/api.py`）。追踪调用方、被调用方、测试与配置。静态检查可辅助判断，执行前确保检出的代码对应 MR 源提交。
 - 对比改动前后的行为，确认本次改动如何导致问题。未改动的调用方也可以是主证据，需要附上导致回归的新增行、删除行、重命名或文件模式改变。已确认的存量问题略过，归因存疑的候选标记为 `uncertain`。
@@ -47,7 +48,7 @@ python "<SKILL_DIR>/scripts/render_report.py" --input .review/verified.json --fo
 
 校验脚本先检查候选 JSON 对应当前 diff，再从固定提交读取证据，检查完整原文、行号与改动依据。新提交改变 diff 后，按新范围审查并生成候选 JSON。回源复核驳回项，修正后重跑。归因说明需要审查者结合两侧行为判断。
 
-向请求方返回报告、覆盖范围、发现数和产物位置。报告列出实际采用的项目规范、覆盖状态和合入建议。经核实的高危回归为 `request_changes`。有其他发现、待确认候选、有跳过或未审查的文件时为 `comment`。覆盖完整或 diff 为空，且没有待处理发现时为 `approve`。
+向请求方返回报告、覆盖范围、发现数和产物位置。报告列出实际采用的项目规范、覆盖状态和合入建议。经核实的高危回归为 `request_changes`。有其他发现、待确认候选、覆盖缺口、编译失败或缺少项目要求的编译验证时为 `comment`。覆盖完整或 diff 为空，且没有待处理发现时为 `approve`。
 
 ## full（按需）
 

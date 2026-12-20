@@ -347,6 +347,56 @@ def verify_reviewed_standards(
     return verified
 
 
+NATIVE_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp",
+                   ".tpp", ".S", ".s", ".C", ".H", ".cmake", ".aidl", ".hal", ".ld"}
+NATIVE_BUILD_FILES = {"Android.bp", "Android.mk", "Application.mk", "CMakeLists.txt",
+                      "common.mk", "qconfig.mk", "Makefile", "compile_commands.json"}
+
+
+def needs_platform_coverage(context: dict[str, Any]) -> bool:
+    return any(
+        PurePosixPath(path).suffix in NATIVE_SUFFIXES or PurePosixPath(path).name in NATIVE_BUILD_FILES
+        for item in context["files"]
+        for path in (item["old_path"], item["new_path"])
+        if path
+    )
+
+
+def verify_platform_coverage(raw: Any, head: str) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        raise ValueError("platform_coverage must be a JSON array.")
+    coverage = []
+    targets: set[str] = set()
+    for index, item in enumerate(raw):
+        label = f"platform_coverage[{index}]"
+        if not isinstance(item, dict):
+            raise ValueError(f"{label} must be an object.")
+        target, notes, source = (item.get(key) for key in ("target", "notes", "source_review"))
+        if not all(isinstance(value, str) and value.strip() for value in (target, notes)):
+            raise ValueError(f"{label} requires a target and notes.")
+        target = target.strip()
+        if target.casefold() in targets:
+            raise ValueError(f"{label} repeats target {target}.")
+        targets.add(target.casefold())
+        if source not in ("reviewed", "pending"):
+            raise ValueError(f"{label}.source_review must be reviewed or pending.")
+        build = item.get("build")
+        if not isinstance(build, dict) or build.get("status") not in ("not_verified", "passed", "failed"):
+            raise ValueError(f"{label}.build requires a valid status.")
+        result = {"status": build["status"]}
+        if "required" in build:
+            if not isinstance(build["required"], bool):
+                raise ValueError(f"{label}.build.required must be a boolean.")
+            result["required"] = build["required"]
+        if build["status"] != "not_verified":
+            evidence = build.get("evidence")
+            if build.get("commit") != head or not isinstance(evidence, str) or not evidence.strip():
+                raise ValueError(f"{label}.build requires the MR head commit and evidence.")
+            result.update(commit=head, evidence=evidence.strip())
+        coverage.append({"target": target, "source_review": source, "notes": notes.strip(), "build": result})
+    return coverage
+
+
 def verify_payload(
     repo: Path,
     payload: Any,
@@ -370,6 +420,16 @@ def verify_payload(
         raise ValueError("Use --diff-context for diff mode, or omit it for full mode.")
 
     diff_summary = summarize_diff_coverage(diff_context, meta) if diff_context is not None else None
+    platform_coverage = []
+    if diff_context is not None:
+        platform_coverage = verify_platform_coverage(meta.get("platform_coverage", []), diff_context["head"])
+        if not platform_coverage and needs_platform_coverage(diff_context):
+            platform_coverage = [{
+                "target": "未确定",
+                "source_review": "pending",
+                "notes": "变更涉及原生代码或构建配置，尚未记录受影响目标。",
+                "build": {"status": "not_verified"},
+            }]
     diff = DiffEvidence(repo, diff_context) if diff_context is not None else None
     standards = None
     if "reviewed_standards" in meta:
@@ -435,9 +495,17 @@ def verify_payload(
     if standards is not None:
         result["reviewed_standards"] = standards
     if diff_summary is not None:
+        if platform_coverage:
+            result["platform_coverage"] = platform_coverage
+        platform_pending = any(
+            row["source_review"] == "pending"
+            or row["build"]["status"] == "failed"
+            or (row["build"].get("required") and row["build"]["status"] == "not_verified")
+            for row in platform_coverage
+        )
         if counts["critical"] or counts["high"]:
             verdict = "request_changes"
-        elif deduped or rejected or diff_summary["coverage"]["status"] in {"partial", "unreviewed"}:
+        elif deduped or rejected or platform_pending or diff_summary["coverage"]["status"] in {"partial", "unreviewed"}:
             verdict = "comment"
         else:
             verdict = "approve"

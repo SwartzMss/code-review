@@ -109,6 +109,20 @@ def render_markdown(data: dict[str, Any]) -> str:
         else:
             lines.append("未记录适用的项目规范。")
 
+    if data.get("platform_coverage"):
+        lines.extend(["", "## 平台覆盖", ""])
+        build_labels = {"not_verified": "未验证", "passed": "通过", "failed": "失败"}
+        for row in data["platform_coverage"]:
+            build = row["build"]
+            source_label = "已审查" if row["source_review"] == "reviewed" else "待确认"
+            build_label = build_labels[build["status"]]
+            if build.get("required"):
+                build_label += "（项目要求）"
+            lines.append(f"- **{row['target']}** · 源码审查 {source_label} · 编译验证 {build_label}")
+            lines.append(f"  - {row['notes']}")
+            if build.get("evidence"):
+                lines.append(f"  - 编译依据 `{build['commit'][:12]}` · {build['evidence']}")
+
     lines.extend(["", "## 问题清单", ""])
     if not findings and coverage.get("status") == "unreviewed":
         lines.append("尚无完成审查的文件，当前没有已校验发现。")
@@ -264,6 +278,8 @@ def render_sarif(data: dict[str, Any]) -> str:
     run = sarif["runs"][0]
     if "reviewed_standards" in data:
         run["properties"] = {"reviewedStandards": data["reviewed_standards"]}
+    if "platform_coverage" in data:
+        run.setdefault("properties", {})["platformCoverage"] = data["platform_coverage"]
     if diff:
         run.setdefault("properties", {}).update({"verdict": data["verdict"], "diff": diff})
         coverage = diff.get("coverage") or {}
