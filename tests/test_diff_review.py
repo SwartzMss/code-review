@@ -310,6 +310,33 @@ class TestDiffReview(unittest.TestCase):
         self.assertEqual(result["verdict"], "comment")
         self.assertEqual(result["platform_coverage"][0]["source_review"], "pending")
 
+    def test_project_context_tracks_renamed_headers_and_build_variants(self) -> None:
+        (self.repo / "vendor/oem").mkdir(parents=True)
+        self.write("vendor/oem/frame.h", "#ifdef __QNXNTO__\nint decode(int value);\n#endif\n")
+        self.write("vendor/oem/main.cpp", '#include "frame.h"\nint main(){return 0;}\n')
+        self.write("vendor/oem/Android.bp", 'cc_binary { name: "main" }\n')
+        self.write("compile_commands.json", json.dumps([
+            {"file": "vendor/oem/main.cpp", "arguments": ["qcc", "-D__QNXNTO__", "-Ivendor/oem"]},
+            {"file": "vendor/oem/main.cpp", "arguments": ["clang", "-D", "__ANDROID__", "--target=aarch64-linux-android"]},
+        ]))
+        base = self.commit("native module")
+        self.git("mv", "vendor/oem/frame.h", "vendor/oem/frame_v2.h")
+        head = self.commit("rename native header")
+        self.cli("diff_context.py", "--base", base, "--head", head, "--out", ".review/diff.json")
+        self.git("checkout", "--detach", base)
+        self.write("vendor/oem/main.cpp", "// unrelated worktree content\n")
+        self.cli("project_context.py", "--diff-context", ".review/diff.json", "--out", ".review/project.json")
+        data = json.loads((self.repo / ".review/project.json").read_text(encoding="utf-8"))
+        self.assertEqual((data["base"], data["head"]), (base, head))
+        self.assertEqual(data["old"]["platform_hints"]["android"], ["vendor/oem/Android.bp"])
+        self.assertEqual(data["old"]["platform_hints"]["qnx"], ["vendor/oem/frame.h"])
+        self.assertEqual(data["old"]["include_candidates"]["vendor/oem/frame.h"]["files"],
+                         ["vendor/oem/main.cpp"])
+        self.assertEqual(data["new"]["include_candidates"]["vendor/oem/frame_v2.h"]["files"], [])
+        variants = data["old"]["compilation_variants"]["compile_commands.json"]
+        self.assertEqual([entry["defines"] for entry in variants], [["__QNXNTO__"], ["__ANDROID__"]])
+        self.assertEqual(variants[1]["target_flags"], ["aarch64-linux-android"])
+
     def test_coverage_cannot_be_reused_after_push_to_same_file(self) -> None:
         self.write("math_ops.py", "def a():\n    return 0\n\ndef b():\n    return 0\n")
         base = self.commit("base")

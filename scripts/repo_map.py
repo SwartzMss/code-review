@@ -11,6 +11,7 @@ import ast
 import fnmatch
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -39,7 +40,6 @@ IGNORE_DIRS = {
     ".next",
     ".nuxt",
     "coverage",
-    "vendor",
 }
 
 IGNORE_FILE_PATTERNS = (
@@ -100,6 +100,11 @@ LANG_BY_EXT = {
     ".cpp": "cpp",
     ".cxx": "cpp",
     ".hpp": "cpp",
+    ".hh": "cpp",
+    ".hxx": "cpp",
+    ".inl": "cpp",
+    ".ipp": "cpp",
+    ".tpp": "cpp",
     ".cs": "csharp",
     ".rb": "ruby",
     ".php": "php",
@@ -157,6 +162,8 @@ RISK_PATTERNS: dict[str, list[re.Pattern[str]]] = {
 JS_IMPORT_RE = re.compile(
     r"""(?:import\s+(?:[\s\S]*?\s+from\s+)?|export\s+[\s\S]*?\s+from\s+|require\s*\(\s*)["']([^"']+)["']"""
 )
+QUOTED_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"\r\n]+)"', re.MULTILINE)
+NATIVE_MAIN_RE = re.compile(r'^\s*(?:int|auto)\s+main\s*\(', re.MULTILINE)
 GO_IMPORT_SINGLE_RE = re.compile(r'^\s*import\s+(?:[.\w]+\s+)?"([^"]+)"\s*$', re.MULTILINE)
 GO_IMPORT_BLOCK_RE = re.compile(r'import\s*\(([\s\S]*?)\)')
 GO_IMPORT_PATH_RE = re.compile(r'"([^"]+)"')
@@ -314,6 +321,8 @@ def parse_generic(lang: str, text: str) -> tuple[list[str], list[str]]:
         raw_imports.extend(m.group(1) for m in GO_IMPORT_SINGLE_RE.finditer(text))
         for block in GO_IMPORT_BLOCK_RE.finditer(text):
             raw_imports.extend(m.group(1) for m in GO_IMPORT_PATH_RE.finditer(block.group(1)))
+    elif lang in {"c", "cpp"}:
+        raw_imports.extend(QUOTED_INCLUDE_RE.findall(text))
     return symbols, raw_imports
 
 
@@ -444,7 +453,8 @@ def matches_scope(rel: str, scopes: list[str]) -> bool:
 
 
 def analyze_repo(repo: Path, scopes: list[str], max_files: int, max_file_bytes: int) -> dict[str, Any]:
-    all_files = list_repo_files(repo, max_files=max_files)
+    listed = list_repo_files(repo, max_files=max_files + 1)
+    all_files = listed[:max_files]
     all_file_set = set(all_files)
     py_index = build_python_module_index(all_files)
     churn = get_git_churn(repo)
@@ -499,6 +509,11 @@ def analyze_repo(repo: Path, scopes: list[str], max_files: int, max_file_bytes: 
                         for r in raw_imports
                         if (d := resolve_js_import(rel, r, all_file_set)) is not None
                     }
+                elif lang in {"c", "cpp"}:
+                    for include in raw_imports:
+                        local = posixpath.normpath(posixpath.join(posixpath.dirname(rel), include))
+                        if local in all_file_set:
+                            deps.add(local)
             info["symbols"] = symbols
             info["imports"] = sorted(deps)
 
@@ -509,6 +524,8 @@ def analyze_repo(repo: Path, scopes: list[str], max_files: int, max_file_bytes: 
             if "entrypoint" in tags:
                 info["is_entrypoint"] = True
                 tags.remove("entrypoint")
+            if lang in {"c", "cpp"} and NATIVE_MAIN_RE.search(text):
+                info["is_entrypoint"] = True
             info["risk_tags"] = tags
             dep_graph[rel] = sorted(deps)
             for dep in deps:
@@ -611,6 +628,7 @@ def analyze_repo(repo: Path, scopes: list[str], max_files: int, max_file_bytes: 
         "scopes": scopes or ["."],
         "stats": {
             "total_files": len(all_files),
+            "inventory_truncated": len(listed) > max_files,
             "scoped_code_files": len(scoped_code),
             "languages": dict(lang_counts.most_common()),
             "dependency_edges": sum(len(v) for v in dep_graph.values()),
@@ -645,6 +663,8 @@ def to_markdown(data: dict[str, Any]) -> str:
         lines.append(
             f"| {unit['id']} | `{unit['name']}` | {unit['file_count']} | {unit['total_lines']} | {unit['risk_score']} | {rules} |"
         )
+    if stats["inventory_truncated"]:
+        lines.extend(["", "File inventory reached the scan limit. Increase `--max-files` to expand the map."])
     if data["entrypoints"]:
         lines.extend(["", "## Entrypoints", ""])
         for ep in data["entrypoints"][:15]:

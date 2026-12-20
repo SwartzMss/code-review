@@ -10,12 +10,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 TSC_RE = re.compile(r"^(.+?)\((\d+),(\d+)\):\s+(error|warning)\s+(TS\d+):\s+(.+)$")
 GO_VET_RE = re.compile(r"^(.+?\.go):(\d+)(?::\d+)?:\s+(.+)$")
@@ -382,12 +384,53 @@ def run_analyzers(repo: Path, files: list[str], timeout: int, semgrep_config: st
     }
 
 
+def import_sarif(repo: Path, reports: list[Path], files: list[str]) -> dict[str, Any]:
+    """Read existing CI analysis artifacts without launching analyzers."""
+    tools = []
+    issues = []
+    paths = set(files)
+    for report in reports:
+        data = json.loads(report.read_text(encoding="utf-8-sig"))
+        if data.get("version") != "2.1.0" or not isinstance(data.get("runs"), list):
+            raise ValueError(f"{report.name}: expected a SARIF 2.1.0 report")
+        for run in data["runs"]:
+            tool = run["tool"]["driver"]["name"]
+            before = len(issues)
+            unmapped = 0
+            for result in run.get("results", []):
+                locations = result.get("locations", [])
+                location = locations[0].get("physicalLocation", {}) if locations else {}
+                artifact = location.get("artifactLocation", {})
+                uri = artifact.get("uri", "")
+                parsed = urlsplit(uri)
+                file = unquote(parsed.path)
+                path = posixpath.normpath(file.replace("\\", "/")) if file else ""
+                line = location.get("region", {}).get("startLine", 0)
+                if (path in {"", ".", ".."} or path.startswith(("/", "../")) or ":" in path
+                        or parsed.scheme or parsed.netloc or artifact.get("uriBaseId") not in (None, "%SRCROOT%")
+                        or not isinstance(line, int) or line < 1):
+                    unmapped += 1
+                    continue
+                if paths and path not in paths:
+                    continue
+                message = result.get("message", {})
+                issues.append({"tool": tool, "file": path, "line": line,
+                               "rule": result.get("ruleId", ""), "severity": result.get("level", "warning"),
+                               "message": message.get("text") or message.get("markdown", "")})
+            tools.append({"tool": tool, "status": "imported", "artifact": report.name,
+                          "issue_count": len(issues) - before, "unmapped_count": unmapped})
+    return {"repo": repo.as_posix(), "files_filter": sorted(paths), "tools": tools,
+            "issues": issues, "total_issues": len(issues)}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run allowlisted read-only static analyzers.")
     parser.add_argument("--repo", default=".", help="Path to target repository")
     parser.add_argument("--files", nargs="*", default=[], help="Optional list of changed relative file paths")
     parser.add_argument("--timeout", type=int, default=60, help="Timeout per tool in seconds")
     parser.add_argument("--semgrep-config", help="Explicit Semgrep config path or registry ID (local-only by default)")
+    parser.add_argument("--sarif", action="append", type=Path, default=[],
+                        help="Import an existing SARIF report without running analyzers. Repeat for multiple reports.")
     parser.add_argument("--out", help="Write normalized JSON to file instead of stdout")
     args = parser.parse_args(argv)
 
@@ -396,7 +439,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: repository directory not found: {repo}", file=sys.stderr)
         return 2
 
-    result = run_analyzers(repo, files=args.files, timeout=args.timeout, semgrep_config=args.semgrep_config)
+    try:
+        if args.sarif:
+            result = import_sarif(repo, args.sarif, args.files)
+        else:
+            result = run_analyzers(repo, files=args.files, timeout=args.timeout, semgrep_config=args.semgrep_config)
+    except (OSError, ValueError, AttributeError, TypeError, KeyError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     payload = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
     if args.out:
         out_path = Path(args.out)

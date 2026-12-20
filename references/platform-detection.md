@@ -11,3 +11,21 @@
 | QNX | `__QNXNTO__`、`sys/neutrino.h`、`qcc`、QNX toolchain | [QNX](platform-qnx.md) |
 | Android Native | `Android.bp`、`Android.mk`、NDK、`__ANDROID__`、Binder/JNI | [Android Native](platform-android-native.md) |
 | T-Box | 产品架构、目标及模块文档中确认的车载终端组件 | [T-Box](domain-tbox.md) |
+
+## 从固定提交收集上下文
+
+```bash
+python "<SKILL_DIR>/scripts/project_context.py" --repo "<REPO>" --diff-context .review/diff.json --out .review/project-context.json
+```
+
+输出分别列出旧侧和新侧的构建配置、平台线索、改动头文件的直接 include 候选和仓库内编译数据库的配置。include 按名称搜索，遇到同名头文件时核对实际 include 路径。条件编译、间接包含和生成头文件需要沿构建配置继续追踪。若输出 `limitations`，按需提高 `--limit` 或直接查看固定提交。构建数据库内各条目保留宏、include 路径和目标选项，命令只作数据读取。
+
+## 使用现成的分析结果
+
+先核对 CI 产物的提交及构建目标。适用时导入工具或 CI 已生成的 SARIF 2.1.0，可多次指定 `--sarif`。使用仓库相对 URI 的诊断会进入结果，无法定位的条目单独计数。必要时用 CI 提供的路径映射处理产物。
+
+```bash
+python "<SKILL_DIR>/scripts/run_static.py" --repo "<REPO>" --sarif "<CI_ARTIFACT>" --out .review/static.json
+```
+
+对每条诊断复核改动依据及原文。确认后写入候选，生成报告时给 `verify_findings.py` 传 `--static .review/static.json` 以记录导入摘要。导入的诊断和实际编译状态分别记录，编译状态采用目标匹配的 CI 构建结果。

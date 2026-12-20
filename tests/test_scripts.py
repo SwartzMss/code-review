@@ -16,6 +16,21 @@ import verify_findings  # noqa: E402
 
 
 class TestRepoMap(unittest.TestCase):
+    def test_native_vendor_scope_includes_and_scan_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "vendor/oem"
+            directory.mkdir(parents=True)
+            (directory / "frame.hh").write_text("int frame();\n", encoding="utf-8")
+            (directory / "main.cpp").write_text('#include "frame.hh"\nint main() {}\n', encoding="utf-8")
+            data = repo_map.analyze_repo(root, ["vendor/oem"], 100, 100_000)
+            self.assertEqual(data["stats"]["scoped_code_files"], 2)
+            self.assertEqual(data["stats"]["dependency_edges"], 1)
+            self.assertEqual(data["entrypoints"], ["vendor/oem/main.cpp"])
+            limited = repo_map.analyze_repo(root, ["vendor/oem"], 1, 100_000)
+            self.assertTrue(limited["stats"]["inventory_truncated"])
+            self.assertIn("scan limit", repo_map.to_markdown(limited))
+
     def test_python_graph_cycles_and_units(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -57,6 +72,34 @@ class TestRepoMap(unittest.TestCase):
             scoped = repo_map.analyze_repo(root, scopes=["src/auth"], max_files=100, max_file_bytes=100_000)
             self.assertEqual([u["name"] for u in scoped["review_units"]], ["src/auth"])
             self.assertIn("src/orders/api.py", scoped["review_units"][0]["context_files"])
+
+
+class TestSarifImport(unittest.TestCase):
+    def test_import_keeps_only_locatable_results_in_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = root / "native.sarif"
+            def entry(uri: str) -> dict:
+                return {
+                    "message": {"text": "review this diagnostic"}, "ruleId": "check",
+                    "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri},
+                                                        "region": {"startLine": 5}}}],
+                }
+
+            report.write_text(json.dumps({"version": "2.1.0", "runs": [{
+                "tool": {"driver": {"name": "clang-tidy"}},
+                "results": [entry("vendor/main.cpp"), entry("other.cpp"), entry("file:///tmp/unmapped.cpp")],
+            }]}), encoding="utf-8")
+            result = run_static.import_sarif(root, [report], ["vendor/main.cpp"])
+            self.assertEqual([issue["file"] for issue in result["issues"]], ["vendor/main.cpp"])
+            self.assertEqual(result["tools"], [{
+                "tool": "clang-tidy", "status": "imported", "artifact": "native.sarif",
+                "issue_count": 1, "unmapped_count": 1,
+            }])
+            verified = verify_findings.verify_payload(root, {"findings": []}, static_data=result)
+            self.assertIn("从产物导入", render_report.render_markdown(verified))
+            run, = json.loads(render_report.render_sarif(verified))["runs"]
+            self.assertEqual(run["properties"]["staticAnalysis"]["total_issues"], 1)
 
 
 class TestVerifyFindings(unittest.TestCase):

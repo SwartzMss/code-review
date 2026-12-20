@@ -34,6 +34,8 @@ python scripts/render_report.py --input .review/verified.json --format sarif --o
 
 嵌入式 C/C++ MR 会根据变更及构建配置识别受影响的目标，按需使用 QNX、Android Native 和 T-Box 规则。报告独立记录各目标的源码审查和编译验证状态。详见 [平台识别方法](references/platform-detection.md)。
 
+`scripts/project_context.py --diff-context .review/diff.json` 从固定提交收集构建配置和头文件引用线索。`scripts/run_static.py --sarif <CI_ARTIFACT>` 可导入已有静态分析结果，诊断仍需通过证据校验。
+
 ## 全仓审查
 
 ```bash

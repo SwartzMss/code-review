@@ -82,11 +82,17 @@ def render_markdown(data: dict[str, Any]) -> str:
     if isinstance(static_sum, dict):
         tools = static_sum.get("tools") or []
         ok_tools = [f"{t['tool']}({t.get('issue_count', 0)})" for t in tools if t.get("status") == "ok"]
+        imported = [
+            f"{t['tool']}（{t['artifact']}，{t['issue_count']} 条，未定位 {t['unmapped_count']} 条）"
+            for t in tools if t.get("status") == "imported"
+        ]
         skipped = [t["tool"] for t in tools if t.get("status") == "skipped"]
         failed = [t["tool"] for t in tools if t.get("status") == "failed"]
         parts = []
         if ok_tools:
             parts.append("已跑: " + ", ".join(ok_tools))
+        if imported:
+            parts.append("从产物导入 " + "，".join(imported))
         if skipped:
             parts.append("跳过: " + ", ".join(skipped))
         if failed:
@@ -280,6 +286,8 @@ def render_sarif(data: dict[str, Any]) -> str:
         run["properties"] = {"reviewedStandards": data["reviewed_standards"]}
     if "platform_coverage" in data:
         run.setdefault("properties", {})["platformCoverage"] = data["platform_coverage"]
+    if data.get("static_summary"):
+        run.setdefault("properties", {})["staticAnalysis"] = data["static_summary"]
     if diff:
         run.setdefault("properties", {}).update({"verdict": data["verdict"], "diff": diff})
         coverage = diff.get("coverage") or {}
