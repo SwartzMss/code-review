@@ -35,6 +35,14 @@ def normalize_ws(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def is_repo_path(value: str) -> bool:
+    path = PurePosixPath(value)
+    return (
+        bool(value) and not path.is_absolute() and ".." not in path.parts
+        and path.as_posix() == value and "\0" not in value
+    )
+
+
 def compute_fingerprint(finding: dict[str, Any]) -> str:
     key_rule = str(finding.get("rule_id") or finding.get("category") or "general").lower().strip()
     evidence = finding.get("evidence") or []
@@ -126,8 +134,7 @@ def validate_finding(
         if diff:
             if side not in ("old", "new"):
                 return None, {"title": item["title"], "reason": "invalid_side", "detail": "Use old or new"}
-            path = PurePosixPath(raw_file)
-            if path.is_absolute() or ".." in path.parts or path.as_posix() != raw_file or "\0" in raw_file:
+            if not is_repo_path(raw_file):
                 return None, {"title": item["title"], "reason": "invalid_path", "detail": raw_file}
             norm_rel = raw_file
             try:
@@ -308,6 +315,38 @@ def summarize_diff_coverage(context: dict[str, Any], candidates: dict[str, Any])
     }
 
 
+def verify_reviewed_standards(
+    repo: Path, standards: Any, base: str | None,
+) -> list[dict[str, str]]:
+    if not isinstance(standards, list):
+        raise ValueError("reviewed_standards must be a JSON array.")
+    verified = []
+    for index, standard in enumerate(standards):
+        file = standard.get("file") if isinstance(standard, dict) else None
+        applied = standard.get("applied") if isinstance(standard, dict) else None
+        if (
+            not isinstance(file, str) or not is_repo_path(file)
+            or not isinstance(applied, str) or not applied.strip()
+        ):
+            raise ValueError(f"reviewed_standards[{index}] requires a repository path and a nonempty applied rule.")
+        if base:
+            try:
+                is_file = git(repo, "cat-file", "-t", f"{base}:{file}").strip() == b"blob"
+            except ValueError:
+                is_file = False
+        else:
+            try:
+                resolved = (repo / file).resolve()
+                is_file = resolved.is_relative_to(repo) and resolved.is_file()
+            except (OSError, RuntimeError, ValueError):
+                is_file = False
+        if not is_file:
+            source = "diff base" if base else "working tree"
+            raise ValueError(f"reviewed_standards[{index}] source file is unavailable in the {source}: {file}")
+        verified.append({"file": file, "applied": applied.strip()})
+    return verified
+
+
 def verify_payload(
     repo: Path,
     payload: Any,
@@ -332,6 +371,10 @@ def verify_payload(
 
     diff_summary = summarize_diff_coverage(diff_context, meta) if diff_context is not None else None
     diff = DiffEvidence(repo, diff_context) if diff_context is not None else None
+    standards = None
+    if "reviewed_standards" in meta:
+        base = diff_context["base"] if diff_context is not None else None
+        standards = verify_reviewed_standards(repo, meta["reviewed_standards"], base)
     valid: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
     preexisting = 0
@@ -389,6 +432,8 @@ def verify_payload(
         "findings": deduped,
         "rejected": rejected,
     }
+    if standards is not None:
+        result["reviewed_standards"] = standards
     if diff_summary is not None:
         if counts["critical"] or counts["high"]:
             verdict = "request_changes"

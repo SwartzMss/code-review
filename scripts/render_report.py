@@ -97,6 +97,18 @@ def render_markdown(data: dict[str, Any]) -> str:
     if summary:
         lines.extend(["", "## 摘要", "", summary])
 
+    if "reviewed_standards" in data:
+        lines.extend(["", "## 采用的项目规范", ""])
+        source = f"来源提交 `{diff['base'][:12]}`" if diff else "来源为当前检出版本"
+        standards = data["reviewed_standards"]
+        if standards:
+            lines.append(source)
+            lines.append("")
+            for standard in standards:
+                lines.append(f"- `{standard['file']}` — {standard['applied']}")
+        else:
+            lines.append("未记录适用的项目规范。")
+
     lines.extend(["", "## 问题清单", ""])
     if not findings and coverage.get("status") == "unreviewed":
         lines.append("尚无完成审查的文件，当前没有已校验发现。")
@@ -249,9 +261,11 @@ def render_sarif(data: dict[str, Any]) -> str:
             }
         ],
     }
+    run = sarif["runs"][0]
+    if "reviewed_standards" in data:
+        run["properties"] = {"reviewedStandards": data["reviewed_standards"]}
     if diff:
-        run = sarif["runs"][0]
-        run["properties"] = {"verdict": data["verdict"], "diff": diff}
+        run.setdefault("properties", {}).update({"verdict": data["verdict"], "diff": diff})
         coverage = diff.get("coverage") or {}
         if coverage.get("status") in INCOMPLETE_COVERAGE:
             run["invocations"] = [{

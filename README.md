@@ -8,13 +8,13 @@
 
 [Instructions 模板](assets/agent-instructions.md)供已有 Agent 按需补充审查偏好。
 
-- **MR 审查**：“请审查这个 MR 相对目标分支的改动，给出合入建议。”
+- **MR 审查**：直接发送 MR/PR 链接。Agent 会解析比较范围、读取项目规范并生成报告。
 - **限定重点**：“审查这个 MR，重点看订单状态的兼容性。”
 - **全仓审查**：“使用 full 模式审查整个仓库。”
 
 ## MR diff 工作流
 
-需要 Git 和 Python 3.10+，脚本无第三方 Python 依赖。先确保本地有 MR 的目标与源提交，再以实际目标分支和源提交替换示例中的引用。
+需要 Git 和 Python 3.10+，脚本无第三方 Python 依赖。Agent 根据 MR 链接通过可用的只读渠道查询元数据，固定目标和源提交。单独运行脚本时，传入已经取得的 Git 引用。
 
 ```bash
 python scripts/diff_context.py --repo . --base origin/main --head HEAD --out .review/diff.json
@@ -22,7 +22,7 @@ python scripts/diff_context.py --repo . --base origin/main --head HEAD --out .re
 
 默认以目标和源提交的 merge base 为旧侧。已从平台取得准确的 diff 基准时，使用 `--base <diff-base-sha> --head <source-sha> --exact-base`。当前入口使用 Git 提交范围，适合 MR/PR 和已提交的分支比较。
 
-Agent 读取 diff 和固定提交里的上下游代码，按 [候选结果格式](references/report-template.md) 写入 `.review/candidates.json`，并将本次 diff 的 `base`、`head` 和 `diff_id` 写入候选文件的 `diff` 对象。更新提交后需要重新生成审查记录。两种报告都包含覆盖状态和合入建议。
+Agent 按 [项目规范查找方法](references/project-standards.md) 读取基准版本的规范，并追踪改动在上下游的影响。按 [候选结果格式](references/report-template.md) 记录本次 diff 的 `base`、`head` 和 `diff_id`、采用的规范和已审文件。更新提交后需要重新生成审查记录。两种报告都包含实际采用的规范、覆盖状态和合入建议。
 
 ```bash
 python scripts/verify_findings.py --repo . --input .review/candidates.json --diff-context .review/diff.json --out .review/verified.json

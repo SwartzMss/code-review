@@ -67,6 +67,7 @@ class TestDiffReview(unittest.TestCase):
         }
 
     def test_delete_only_cli_chain_uses_pinned_old_side(self) -> None:
+        self.write("AGENTS.md", "Preserve the total for empty orders.\n")
         self.write("totals.py", "def total(items):\n    if not items: return 0\n    return items[0]\n")
         self.write("defaults.py", "DEFAULT_TOTAL = 0\n")
         base = self.commit("base")
@@ -87,6 +88,9 @@ class TestDiffReview(unittest.TestCase):
             "mode": "diff",
             "diff": self.diff_binding(context),
             "reviewed_files": ["totals.py", "defaults.py"],
+            "reviewed_standards": [
+                {"file": "AGENTS.md", "applied": "Preserve the total for empty orders."},
+            ],
             "findings": [self.candidate([
                 self.evidence("totals.py", 2, "    if not items: return 0", "old"),
                 self.evidence("defaults.py", 1, "DEFAULT_TOTAL = 0", "old"),
@@ -100,11 +104,36 @@ class TestDiffReview(unittest.TestCase):
         verified = json.loads((self.repo / ".review/verified.json").read_text(encoding="utf-8"))
         self.assertEqual(verified["verdict"], "request_changes")
         self.assertTrue(verified["findings"][0]["evidence"][0]["in_diff"])
-        self.assertIn("totals.py:2-2`（旧侧）", (self.repo / ".review/report.md").read_text(encoding="utf-8"))
+        markdown = (self.repo / ".review/report.md").read_text(encoding="utf-8")
+        self.assertIn("totals.py:2-2`（旧侧）", markdown)
+        self.assertIn("采用的项目规范", markdown)
+        self.assertIn("AGENTS.md` — Preserve the total for empty orders.", markdown)
         sarif = json.loads((self.repo / ".review/report.sarif").read_text(encoding="utf-8"))
         location = sarif["runs"][0]["results"][0]["locations"][0]
         self.assertEqual(location["properties"], {"gitSide": "old", "gitCommit": base})
         self.assertEqual(location["physicalLocation"]["artifactLocation"]["uriBaseId"], "%BASE%")
+        self.assertEqual(
+            sarif["runs"][0]["properties"]["reviewedStandards"], verified["reviewed_standards"],
+        )
+
+    def test_standard_added_by_mr_is_not_a_base_source(self) -> None:
+        self.write("readme.txt", "Base commit\n")
+        base = self.commit("base")
+        self.write("AGENTS.md", "Rules added by the MR\n")
+        self.commit("add project rules")
+        context = diff_context.build_context(self.repo, base)
+        payload = {
+            "diff": self.diff_binding(context),
+            "findings": [],
+            "reviewed_files": ["AGENTS.md"],
+            "reviewed_standards": [{"file": "AGENTS.md", "applied": "New rule"}],
+        }
+        with self.assertRaisesRegex(ValueError, "unavailable in the diff base: AGENTS.md"):
+            verify_findings.verify_payload(self.repo, payload, diff_context=context)
+
+        payload["reviewed_standards"] = []
+        verified = verify_findings.verify_payload(self.repo, payload, diff_context=context)
+        self.assertIn("未记录适用的项目规范", render_report.render_markdown(verified))
 
     def test_rename_keeps_distinct_old_and_new_paths(self) -> None:
         self.write("old name.py", "def total(items):\n    subtotal = sum(items)\n    discount = 0\n    return subtotal - discount\n")

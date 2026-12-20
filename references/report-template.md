@@ -11,6 +11,12 @@
     "diff_id": "<diff.json 的 diff_id>"
   },
   "reviewed_files": ["src/totals.py"],
+  "reviewed_standards": [
+    {
+      "file": "AGENTS.md",
+      "applied": "公开接口新增参数需保持既有调用兼容性。"
+    }
+  ],
   "summary": "核对了合计函数以及调用方",
   "findings": [
     {
@@ -50,6 +56,7 @@
 - 第一条证据是主位置。MR 的 `side` 默认为 `new`，删除行用 `old`。路径使用对应 Git 提交中的仓库相对路径，行号从 1 开始，区间两端均包含。提交完整原文行并保留缩进。
 - MR 候选必须给出 `change_reason`，且证据中至少有一个依据落在增删行上。确认是重命名或文件模式改变引发的回归时，可在相应证据中填写 `"change_kind": "path"` 或 `"change_kind": "mode"`。归因默认为 `introduced`，存量问题可省略或标为 `preexisting`，待确认的候选标为 `uncertain`。
 - `full` 可提供 `scope` 和 `reviewed_units`，证据使用当前检出文件，省略 `side`、`attribution` 与 `change_reason`。
+- `reviewed_standards` 记录实际用于审查的项目文件和约定。每个条目填仓库相对路径 `file` 和简短的 `applied`，找不到适用规范时填 `[]`。校验器检查来源存在于 diff 基准或全仓检出版本。Markdown 会列出来源及约定，SARIF 写入运行级 `properties.reviewedStandards`。
 
 MR 的校验结果包含 `diff.coverage`，`status` 为 `complete`（完整）、`partial`（部分）、`unreviewed`（尚无文件完成审查）或 `no_changes`（无变更）。Markdown 和 SARIF 都带覆盖状态、文件计数和独立的合入建议。
 
