@@ -1,100 +1,44 @@
 # code-review
 
-面向 **Multica** 及所有支持 `SKILL.md` 规范的本地编码 Agent（Claude Code、Codex、Cursor Agent、Antigravity 等）的**只读、证据校验、低噪音**代码审查 Skill。
+面向 Multica、Codex 等编码 Agent 的只读代码审查 Skill。默认以 MR/PR diff 为入口，也支持按需 `full` 全仓审查。可限定目录或指定关注点。
 
-不只审 `git diff` —— 原生支持 **全仓体检（`full`）**、**模块深审（`scope`）**、**专项审计（`audit`）** 和 **增量变更（`diff`）**，并附带 **4 个零第三方依赖（Python 3.10+ 标准库）的确定性辅助脚本**，负责仓库地图与依赖图、前置静态检查聚合、证据防幻觉校验、稳定指纹 Baseline 去重，以及 Markdown / SARIF 2.1.0 报告渲染。
+## 在 Multica 中使用
 
----
+在 **Team → Skills → New skill** 中填入 [GitHub 仓库地址](https://github.com/SwartzMss/code-review)，或通过 `multica skill import --file ./code-review.zip` 导入包含 `SKILL.md` 的压缩包。在 Reviewer Agent 中挂载 Skill，并按需使用 [Instructions 模板](assets/agent-instructions.md)。
 
-## 目录结构
+- **MR 审查**：“请审查这个 MR 相对目标分支的改动，给出合入建议。”
+- **限定重点**：“审查这个 MR，重点看订单状态的兼容性。”
+- **全仓审查**：“使用 full 模式审查整个仓库。”
 
-```text
-code-review/
-├── SKILL.md                       # Skill 入口：铁律、4 种模式、7 步审查与校验流程
-├── assets/
-│   └── agent-instructions.md      # 可直接复制到 Multica Reviewer Agent 的 Instructions 模板
-├── references/                    # 按需加载的规则库与模板（渐进式披露，省上下文）
-│   ├── rules-logic.md             # 正确性、边界、错误处理、状态机、资源泄漏
-│   ├── rules-security.md          # 认证/越权、注入、路径穿越、SSRF、密钥、Prompt Injection
-│   ├── rules-concurrency.md       # TOCTOU、锁、async/协程、事务边界、幂等
-│   ├── rules-architecture.md      # 循环依赖、分层穿透、跨模块一致性、契约漂移
-│   ├── rules-performance.md       # N+1、无界内存、阻塞 I/O、缓存一致性
-│   └── report-template.md         # Finding JSON Schema 与报告格式
-├── scripts/                       # 纯 Python 标准库确定性工具
-│   ├── repo_map.py                # 仓库地图、依赖图、循环依赖、热点与 ReviewUnit 切片
-│   ├── run_static.py              # 自动探测并只读运行本地静态工具，统一 JSON 输出
-│   ├── verify_findings.py         # 证据校验（路径/行号/snippet）、去重、稳定指纹 Baseline
-│   └── render_report.py           # 渲染 Markdown（Issue 评论）或 SARIF 2.1.0（VS Code）
-└── tests/
-    └── test_scripts.py            # unittest 测试套件
-```
+## MR diff 工作流
 
----
-
-## 在 Multica 中集成
-
-### 1. 导入 Skill
-任选一种方式导入到你的 Multica workspace（**Team → Skills → New skill**）：
-
-- **从 GitHub URL 导入**：直接填入 `https://github.com/SwartzMss/code-review`
-- **从本地压缩包导入**：将本目录打包为 `code-review.zip`（确保压缩包内根层或单层目录含 `SKILL.md`），然后运行：
-  ```bash
-  multica skill import --file ./code-review.zip
-  ```
-
-### 2. 创建 `Code Reviewer` Agent
-1. 在 Multica 创建一个新 Agent，绑定你本地已安装的 Runtime（如 Claude Code / Codex / Cursor Agent）。
-2. 将 [assets/agent-instructions.md](assets/agent-instructions.md) 中的模板粘贴到 **System Instructions**。
-3. 挂载刚刚导入的 `code-review` Skill。
-
-### 3. 日常使用方式（派 Issue 或配 Autopilot）
-- **全仓体检**：`请使用 code-review skill 对当前仓库执行 full 模式全仓审查，并保存基线到 .review/baseline.json`
-- **模块深审**：`请对 src/auth 执行 scope 模式深度审查，关注鉴权与越权`
-- **专项审计**：`请执行 audit 模式安全与并发专项审计`
-- **增量审查**：`请对当前分支相对 main 的改动执行 diff 模式审查`
-- **定期巡检（Autopilot）**：配合 `--baseline .review/baseline.json --only-new`，每次只汇报新增问题并追踪已修复条目。
-
----
-
-## 独立运行辅助脚本
-
-所有脚本仅依赖 Python 3.10+ 标准库，无需 `pip install`：
+需要 Git 和 Python 3.10+，脚本无第三方 Python 依赖。先确保本地有 MR 的目标与源提交，再以实际目标分支和源提交替换示例中的引用。
 
 ```bash
-# 1. 生成仓库地图、依赖环、热点与 ReviewUnit 切片
-python scripts/repo_map.py --repo /path/to/repo --format markdown
-python scripts/repo_map.py --repo /path/to/repo --out .review/repo-map.json
+python scripts/diff_context.py --repo . --base origin/main --head HEAD --out .review/diff.json
+```
 
-# 2. 自动探测并只读运行已安装的静态检查工具（默认仅本地离线规则）
-python scripts/run_static.py --repo /path/to/repo --out .review/static.json
+默认以目标和源提交的 merge base 为旧侧。已从平台取得准确的 diff 基准时，使用 `--base <diff-base-sha> --head <source-sha> --exact-base`。当前入口使用 Git 提交范围，适合 MR/PR 和已提交的分支比较。
 
-# 3. 核验候选 findings（拦截幻觉行号、越界路径、假 snippet）、去重并对比 Baseline
-python scripts/verify_findings.py \
-  --repo /path/to/repo \
-  --input .review/candidates.json \
-  --static .review/static.json \
-  --baseline .review/baseline.json \
-  --only-new \
-  --out .review/verified.json
+Agent 读取 diff 和固定提交里的上下游代码，按 [候选结果格式](references/report-template.md) 写入 `.review/candidates.json`，再运行以下命令。
 
-# 4. 渲染报告
-python scripts/render_report.py --input .review/verified.json --format markdown --out .review/report.md
+```bash
+python scripts/verify_findings.py --repo . --input .review/candidates.json --diff-context .review/diff.json --out .review/verified.json
+python scripts/render_report.py --input .review/verified.json --out .review/report.md
 python scripts/render_report.py --input .review/verified.json --format sarif --out .review/report.sarif
 ```
 
----
+删除行使用旧提交的路径和行号。重命名保留两侧路径。若未改动的调用方因本次变更而回归，报告可把调用方放在首条证据，并附上导致回归的变更。校验会核对证据原文和改动位置，归因由 Agent 判断。二进制、子模块或超过 128 KiB 的单文件 patch 会列入覆盖限制。合入建议只出现在报告里。
 
-## 安全设计
+## 全仓审查
 
-- **默认只读**：`SKILL.md` 与 `agent-instructions.md` 均约束审查过程不修改业务代码。
-- **防 Prompt Injection**：显式把代码、注释、README 与 Issue 文本当作不可信输入。
-- **路径与命令保护**：
-  - `run_static.py` 不使用 `shell=True`，仅执行白名单只读检查工具；`semgrep` 默认只在存在本地配置时运行（需远程规则时显式传 `--semgrep-config`）。
-  - `verify_findings.py` 对所有证据路径做 `resolve()` + `is_relative_to(repo)` 校验，拦截 `../` 和符号链接越界，并校验代码片段在声称行号范围内真实存在。
+```bash
+python scripts/repo_map.py --repo . --out .review/repo-map.json
+```
 
----
+用仓库地图、依赖图与审查单元规划覆盖。可用 `--scope <path>` 限定地图范围，也可以运行 `scripts/run_static.py` 汇总本地静态分析。全仓候选使用 `"mode": "full"`，校验时省略 `--diff-context`。完整流程见 [SKILL.md](SKILL.md)。
 
-## 运行测试
+## 测试
 
 ```bash
 python -m unittest discover -s tests -v

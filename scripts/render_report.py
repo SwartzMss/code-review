@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 SARIF_LEVEL = {
     "critical": "error",
@@ -41,8 +43,21 @@ def render_markdown(data: dict[str, Any]) -> str:
         f"| 模式 | `{data.get('mode', 'unknown')}` |",
         f"| 范围 | {scope} |",
         f"| 已校验发现 | **{stats.get('verified_count', len(findings))}** (Critical: {sev.get('critical', 0)}, High: {sev.get('high', 0)}, Medium: {sev.get('medium', 0)}, Low: {sev.get('low', 0)}) |",
-        f"| 校验过滤 | 驳回 {stats.get('rejected_count', 0)} / 去重 {stats.get('duplicate_count', 0)} / 基线忽略 {stats.get('suppressed_baseline_count', 0)} / 基线已修复 {stats.get('resolved_baseline_count', 0)} |",
+        f"| 校验过滤 | 驳回 {stats.get('rejected_count', 0)} / 去重 {stats.get('duplicate_count', 0)} |",
     ]
+    diff = data.get("diff")
+    if diff:
+        lines.extend([
+            f"| 合入建议 | `{data['verdict']}` |",
+            f"| 比较提交 | `{diff['base'][:12]}` → `{diff['head'][:12]}` |",
+            f"| 变更 | {diff['file_count']} 个文件，+{diff['additions']} / -{diff['deletions']}（可统计的文本行） |",
+        ])
+        if diff["skipped_files"] or diff["unreviewed_files"]:
+            lines.extend(["", "## 覆盖范围", ""])
+            for item in diff["skipped_files"]:
+                lines.append(f"- 跳过 `{item['file']}`（{item['reason']}）")
+            for file in diff["unreviewed_files"]:
+                lines.append(f"- 未审查 `{file}`")
 
     static_sum = data.get("static_summary")
     if isinstance(static_sum, dict):
@@ -57,7 +72,7 @@ def render_markdown(data: dict[str, Any]) -> str:
             parts.append("跳过: " + ", ".join(skipped))
         if failed:
             parts.append("失败: " + ", ".join(failed))
-        lines.append(f"| 静态检查 | {'；'.join(parts) or '无'} |")
+        lines.extend(["", "## 静态检查", "", "；".join(parts) or "无"])
 
     summary = (data.get("summary") or "").strip()
     if summary:
@@ -70,24 +85,28 @@ def render_markdown(data: dict[str, Any]) -> str:
         for idx, f in enumerate(findings, start=1):
             badge = SEVERITY_BADGE.get(f.get("severity", "medium"), "MEDIUM")
             rule = f"`{f['rule_id']}`" if f.get("rule_id") else "-"
-            bl = f" | 基线: `{f['baseline_status']}`" if f.get("baseline_status") else ""
             lines.extend(
                 [
                     f"### {idx}. [{badge}] {f['title']}",
                     "",
-                    f"- **类别**: `{f.get('category', 'logic')}` | **置信度**: `{f.get('confidence', 0):.2f}` | **规则**: {rule} | **指纹**: `{f.get('fingerprint', '')}`{bl}",
+                    f"- **类别**: `{f.get('category', 'logic')}` | **置信度**: `{f.get('confidence', 0):.2f}` | **规则**: {rule} | **指纹**: `{f.get('fingerprint', '')}`",
                     f"- **根因**: {f['description']}",
                     f"- **触发路径**: {f['trigger_path']}",
-                    "- **证据链**:",
                 ]
             )
+            if f.get("change_reason"):
+                location = "改动位置" if f["diff_scope"] == "changed" else "受影响位置"
+                lines.append(f"- **改动归因**（{location}） {f['change_reason']}")
+            lines.append("- **证据链**")
             for ev in f.get("evidence") or []:
                 sym = f" (`{ev['symbol']}`)" if ev.get("symbol") else ""
-                lines.append(f"  - `{ev['file']}:{ev['start_line']}-{ev['end_line']}`{sym}")
-                lines.append("    ```text")
-                for sline in str(ev.get("snippet", "")).splitlines():
-                    lines.append(f"    {sline}")
-                lines.append("    ```")
+                side_label = {"old": "（旧侧）", "new": "（新侧）"}.get(ev.get("side"), "")
+                lines.append(f"  - `{ev['file']}:{ev['start_line']}-{ev['end_line']}`{side_label}{sym}")
+                snippet = str(ev.get("snippet", ""))
+                fence = "`" * max(3, 1 + max(map(len, re.findall(r"`+", snippet)), default=0))
+                lines.append(f"    {fence}text")
+                lines.extend(f"    {line}" for line in snippet.splitlines())
+                lines.append(f"    {fence}")
             lines.append(f"- **修复建议**: {f['suggestion']}")
             if f.get("patch_hint"):
                 lines.extend(["  ```text", f"  {f['patch_hint']}", "  ```"])
@@ -112,6 +131,26 @@ def render_markdown(data: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def sarif_location(ev: dict[str, Any], diff: dict[str, Any]) -> dict[str, Any]:
+    side = ev.get("side")
+    location: dict[str, Any] = {
+        "physicalLocation": {
+            "artifactLocation": {
+                "uri": quote(ev["file"], safe="/"),
+                "uriBaseId": "%BASE%" if side == "old" else "%SRCROOT%",
+            },
+            "region": {
+                "startLine": ev["start_line"],
+                "endLine": ev["end_line"],
+                "snippet": {"text": ev.get("snippet", "")},
+            },
+        },
+    }
+    if side and diff:
+        location["properties"] = {"gitSide": side, "gitCommit": diff["base" if side == "old" else "head"]}
+    return location
+
+
 def render_sarif(data: dict[str, Any]) -> str:
     findings = data.get("findings") or []
     rules_map: dict[str, dict[str, Any]] = {}
@@ -126,31 +165,13 @@ def render_sarif(data: dict[str, Any]) -> str:
                 "defaultConfiguration": {"level": SARIF_LEVEL.get(f.get("severity", "medium"), "warning")},
             }
         evidence = f.get("evidence") or []
-        primary = evidence[0]
-        locations = [
-            {
-                "physicalLocation": {
-                    "artifactLocation": {"uri": primary["file"], "uriBaseId": "%SRCROOT%"},
-                    "region": {
-                        "startLine": int(primary["start_line"]),
-                        "endLine": int(primary["end_line"]),
-                        "snippet": {"text": str(primary.get("snippet", ""))},
-                    },
-                }
-            }
-        ]
+        diff = data.get("diff") or {}
+        locations = [sarif_location(evidence[0], diff)]
         related_locations = [
             {
                 "id": idx,
                 "message": {"text": f"Related evidence in {ev['file']}:{ev['start_line']}-{ev['end_line']}"},
-                "physicalLocation": {
-                    "artifactLocation": {"uri": ev["file"], "uriBaseId": "%SRCROOT%"},
-                    "region": {
-                        "startLine": int(ev["start_line"]),
-                        "endLine": int(ev["end_line"]),
-                        "snippet": {"text": str(ev.get("snippet", ""))},
-                    },
-                },
+                **sarif_location(ev, diff),
             }
             for idx, ev in enumerate(evidence[1:], start=1)
         ]
@@ -173,6 +194,9 @@ def render_sarif(data: dict[str, Any]) -> str:
                 "source": f.get("source"),
             },
         }
+        if f.get("diff_scope"):
+            res["properties"]["diffScope"] = f["diff_scope"]
+            res["properties"]["changeReason"] = f["change_reason"]
         if related_locations:
             res["relatedLocations"] = related_locations
         results.append(res)
@@ -194,6 +218,8 @@ def render_sarif(data: dict[str, Any]) -> str:
             }
         ],
     }
+    if data.get("diff"):
+        sarif["runs"][0]["properties"] = {"verdict": data["verdict"], "diff": data["diff"]}
     return json.dumps(sarif, ensure_ascii=False, indent=2) + "\n"
 
 

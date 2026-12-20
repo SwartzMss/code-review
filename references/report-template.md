@@ -1,70 +1,49 @@
-# 报告模板与 Finding JSON Schema
+# 候选结果与报告
 
-## 1. `.review/candidates.json` 输入格式（供 `verify_findings.py` 校验）
-
-可以是顶层对象（推荐）或直接数组：
+候选 JSON 包含 `findings` 数组，允许为空。MR 审查填写 `"mode": "diff"` 与实际审查过的 `reviewed_files`。重命名填写新路径，删除填写旧路径。
 
 ```json
 {
-  "repo": ".",
-  "mode": "full",
-  "scope": ["."],
-  "summary": "简明总结本次审查范围、高风险模块与核心发现（2-4 句）。",
-  "reviewed_units": [
-    {
-      "id": "unit-1",
-      "name": "src/auth",
-      "files": ["src/auth/service.py", "src/auth/middleware.py"],
-      "module_summary": "负责 JWT 解析与权限校验；发现管理路由未挂租户校验。"
-    }
-  ],
+  "mode": "diff",
+  "reviewed_files": ["src/totals.py"],
+  "summary": "核对了合计函数以及调用方",
   "findings": [
     {
       "source": "agent",
-      "category": "security",
+      "category": "logic",
       "severity": "high",
-      "confidence": 0.9,
-      "rule_id": "SEC-AUTH-01",
-      "title": "订单删除接口缺少租户归属校验（IDOR）",
-      "description": "delete_order 仅校验用户已登录，未将 current_user.tenant_id 作为查询/删除条件。",
-      "trigger_path": "任一租户的普通登录用户调用 DELETE /orders/{other_tenant_order_id} 即可删除他方订单。",
+      "confidence": 0.95,
+      "title": "现有调用方缺少新的必填参数",
+      "description": "total 新增了必填参数，但结算页面仍只传一个参数。",
+      "trigger_path": "结算页面调用 total 时触发 TypeError。",
+      "change_reason": "旧签名接受一个参数，新签名要求传入 discount。",
+      "attribution": "introduced",
       "evidence": [
         {
-          "file": "src/orders/api.py",
-          "start_line": 42,
-          "end_line": 46,
-          "symbol": "delete_order",
-          "snippet": "order = db.get(Order, order_id)\ndb.delete(order)"
+          "file": "src/checkout.py",
+          "side": "new",
+          "start_line": 14,
+          "end_line": 14,
+          "snippet": "    amount = total(items)"
+        },
+        {
+          "file": "src/totals.py",
+          "side": "new",
+          "start_line": 3,
+          "end_line": 3,
+          "snippet": "def total(items, discount):"
         }
       ],
-      "suggestion": "查询与删除条件必须同时限定 order_id 和 current_user.tenant_id，不存在或越权时返回 404/403。",
-      "patch_hint": "order = db.query(Order).filter_by(id=order_id, tenant_id=user.tenant_id).first()"
+      "suggestion": "更新所有调用方，或给 discount 提供兼容的默认值。"
     }
   ]
 }
 ```
 
-### 字段约束
-- `source`：`agent` | `static` | `arch`（默认 `agent`）
-- `category`：`logic` | `security` | `concurrency` | `perf` | `arch` | `spec` | `static`
-- `severity`：`critical` | `high` | `medium` | `low`
-- `confidence`：`0.0` ~ `1.0`（低于 `--min-confidence` 默认 `0.6` 会被过滤）
-- `title`、`description`、`trigger_path`、`suggestion`：必填且非空
-- `evidence`：至少 1 条；每条必须包含真实存在的相对路径 `file`、`start_line`、`end_line` 和原文子串 `snippet`（允许忽略首尾空白与换行缩进差异，但文本必须真实存在于对应行范围内）
+- `title`、`description`、`trigger_path`、`suggestion` 为必填。置信度范围为 0 到 1，默认阈值为 0.6。严重度为 `critical`、`high`、`medium` 或 `low`。
+- `source` 可为 `agent`、`static` 或 `arch`。`category` 可为 `logic`、`security`、`concurrency`、`perf`、`arch`、`spec` 或 `static`。按需填写 `rule_id`、`patch_hint` 和证据的 `symbol`。
+- 第一条证据是主位置。MR 的 `side` 默认为 `new`，删除行用 `old`。路径使用对应 Git 提交中的仓库相对路径，行号从 1 开始，区间两端均包含。提交完整原文行并保留缩进。
+- MR 候选必须给出 `change_reason`，且证据中至少有一个依据落在增删行上。确认是重命名或文件模式改变引发的回归时，可在相应证据中填写 `"change_kind": "path"` 或 `"change_kind": "mode"`。归因默认为 `introduced`，存量问题可省略或标为 `preexisting`，待确认的候选标为 `uncertain`。
+- `full` 可提供 `scope` 和 `reviewed_units`，证据使用当前检出文件，省略 `side`、`attribution` 与 `change_reason`。
 
----
-
-## 2. Markdown 报告 / Multica Issue 评论格式
-
-由 `scripts/render_report.py --format markdown` 自动生成，结构如下：
-
-1. **概览**：模式、范围、已校验发现数（按 `critical`/`high`/`medium`/`low` 统计）、拦截/过滤数、前置静态检查状态。
-2. **摘要**：本次审查的核心判断与跨模块风险。
-3. **问题清单**（按 `severity` + `confidence` 排序）：
-   - 标题 + 严重级别 + 类别 + 置信度 + `rule_id` + 短指纹（便于 Baseline 追踪）
-   - 根因说明
-   - 触发路径（`trigger_path`）
-   - 证据链（支持跨文件多个 `file:start_line-end_line` + 原文代码片段）
-   - 修复建议与可选 `patch_hint`
-4. **已审查单元 / 覆盖范围**（如果有）
-5. **已拦截或跳过项**（幻觉/低置信度/基线已知项的数量，保证透明可审计）
+MR 的校验结果带有 base/head、覆盖统计、合入建议，以及每条发现的 `diff_scope`。值为 `changed` 时主证据就是变更依据，为 `related` 时主证据位于受影响的位置。SARIF 中的旧侧位置使用 `%BASE%` 和对应的 `gitCommit` 属性。

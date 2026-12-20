@@ -1,6 +1,6 @@
 # 架构与跨模块设计规则（Architecture）
 
-主要用于 `full` 模式的 **Cross-cutting 横切检查** 与大范围 `scope` 审查。结合 `repo_map.py` 输出的 `dependency_cycles`、`hotspots`、`entrypoints` 重点判断：
+主要用于 `full` 模式的 **Cross-cutting 横切检查** 与影响范围较广的 `diff` 审查。结合 `repo_map.py` 输出的 `dependency_cycles`、`hotspots`、`entrypoints` 重点判断：
 
 ## 必查清单
 1. **模块边界与依赖方向**

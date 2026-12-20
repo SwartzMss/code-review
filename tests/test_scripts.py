@@ -106,7 +106,7 @@ class TestVerifyFindings(unittest.TestCase):
 
     def test_valid_rejected_and_dedup(self) -> None:
         payload = {
-            "mode": "scope",
+            "mode": "full",
             "scope": ["src"],
             "summary": "Found one real IDOR issue.",
             "findings": [
@@ -130,53 +130,6 @@ class TestVerifyFindings(unittest.TestCase):
         self.assertEqual(result["findings"][0]["confidence"], 0.95)
         reasons = {r["reason"] for r in result["rejected"]}
         self.assertEqual(reasons, {"snippet_mismatch", "path_outside_repo", "below_min_confidence"})
-
-    def test_fingerprint_stable_across_line_shift_and_baseline(self) -> None:
-        baseline_path = self.root / ".review" / "baseline.json"
-        first = verify_findings.verify_payload(
-            self.root,
-            {"findings": [self._base_finding()]},
-            save_baseline_path=baseline_path,
-        )
-        fp_before = first["findings"][0]["fingerprint"]
-
-        # Shift code down by 5 blank lines
-        (self.root / "src" / "api.py").write_text(
-            "\n\n\n\n\n"
-            "def delete_order(db, order_id):\n"
-            "    order = db.get(order_id)\n"
-            "    db.delete(order)\n"
-            "    return True\n",
-            encoding="utf-8",
-        )
-        shifted = self._base_finding(
-            evidence=[
-                {
-                    "file": "src/api.py",
-                    "start_line": 7,
-                    "end_line": 8,
-                    "symbol": "delete_order",
-                    "snippet": "order = db.get(order_id)\ndb.delete(order)",
-                }
-            ]
-        )
-        new_finding = self._base_finding(
-            rule_id="LOG-01",
-            category="logic",
-            title="Another distinct finding",
-            evidence=[{"file": "src/other.py", "start_line": 1, "end_line": 2, "symbol": "helper", "snippet": "return x + 1"}],
-        )
-        second = verify_findings.verify_payload(
-            self.root,
-            {"findings": [shifted, new_finding]},
-            baseline_path=baseline_path,
-            only_new=True,
-        )
-        self.assertEqual(second["stats"]["suppressed_baseline_count"], 1)
-        self.assertEqual(second["stats"]["verified_count"], 1)
-        self.assertEqual(second["findings"][0]["title"], "Another distinct finding")
-        self.assertEqual(second["findings"][0]["baseline_status"], "new")
-        self.assertNotEqual(fp_before, second["findings"][0]["fingerprint"])
 
     def test_distinct_snippets_in_same_symbol_do_not_collide(self) -> None:
         f1 = self._base_finding(
@@ -202,8 +155,6 @@ class TestRenderReport(unittest.TestCase):
                 "verified_count": 1,
                 "rejected_count": 0,
                 "duplicate_count": 0,
-                "suppressed_baseline_count": 0,
-                "resolved_baseline_count": 0,
                 "by_severity": {"critical": 0, "high": 1, "medium": 0, "low": 0},
             },
             "findings": [

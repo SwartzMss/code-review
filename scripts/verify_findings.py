@@ -8,7 +8,7 @@ Checks:
 - Exact snippet presence (whitespace-normalized) inside claimed lines
 - Required field & enum validation + confidence threshold
 - Stable content-based fingerprints (survives line shifts) & deduplication
-- Optional baseline diffing (--baseline / --only-new / --save-baseline)
+- Optional old/new commit evidence and diff attribution checks
 """
 
 from __future__ import annotations
@@ -18,8 +18,11 @@ import hashlib
 import json
 import re
 import sys
-from pathlib import Path
+from functools import lru_cache
+from pathlib import Path, PurePosixPath
 from typing import Any
+
+from diff_context import build_context, git, resolve_commit
 
 VALID_SOURCES = {"agent", "static", "arch"}
 VALID_CATEGORIES = {"logic", "security", "concurrency", "perf", "arch", "spec", "static"}
@@ -42,7 +45,29 @@ def compute_fingerprint(finding: dict[str, Any]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
-def validate_finding(repo: Path, item: Any, min_confidence: float) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+class DiffEvidence:
+    def __init__(self, repo: Path, context: dict[str, Any]) -> None:
+        self.repo = repo
+        self.commits = {"old": context["base"], "new": context["head"]}
+        self.files = {
+            (side, item[f"{side}_path"]): item
+            for item in context["files"]
+            for side in self.commits
+            if item[f"{side}_path"] is not None
+        }
+        self.lines = lru_cache(maxsize=128)(self.read_lines)
+
+    def read_lines(self, side: str, path: str) -> list[str]:
+        content = git(self.repo, "cat-file", "blob", f"{self.commits[side]}:{path}")
+        if not content:
+            return []
+        text = content.decode("utf-8", errors="replace").replace("\r\n", "\n")
+        return text.removesuffix("\n").split("\n")
+
+
+def validate_finding(
+    repo: Path, item: Any, min_confidence: float, diff: DiffEvidence | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     if not isinstance(item, dict):
         return None, {"reason": "invalid_type", "detail": "Finding must be a JSON object"}
 
@@ -96,37 +121,37 @@ def validate_finding(repo: Path, item: Any, min_confidence: float) -> tuple[dict
         if not isinstance(snippet, str) or not snippet.strip():
             return None, {"title": item["title"], "reason": "missing_snippet", "detail": f"evidence[{idx}].snippet is empty"}
 
-        norm_rel = raw_file.replace("\\", "/")
-        candidate_path = repo / norm_rel
-        try:
-            resolved = candidate_path.resolve()
-        except OSError as exc:
-            return None, {"title": item["title"], "reason": "invalid_path", "detail": f"{norm_rel}: {exc}"}
+        side = ev.get("side", "new")
+        if diff:
+            if side not in ("old", "new"):
+                return None, {"title": item["title"], "reason": "invalid_side", "detail": "Use old or new"}
+            path = PurePosixPath(raw_file)
+            if path.is_absolute() or ".." in path.parts or path.as_posix() != raw_file or "\0" in raw_file:
+                return None, {"title": item["title"], "reason": "invalid_path", "detail": raw_file}
+            norm_rel = raw_file
+            try:
+                file_lines = diff.lines(side, norm_rel)
+            except ValueError:
+                return None, {"title": item["title"], "reason": "file_not_found", "detail": f"{side}:{norm_rel}"}
+        else:
+            candidate_path = repo / raw_file.replace("\\", "/")
+            try:
+                resolved = candidate_path.resolve()
+                if not resolved.is_relative_to(repo):
+                    return None, {"title": item["title"], "reason": "path_outside_repo", "detail": raw_file}
+                norm_rel = resolved.relative_to(repo).as_posix()
+                file_lines = resolved.read_text(encoding="utf-8", errors="replace").splitlines()
+            except (OSError, RuntimeError, ValueError):
+                return None, {"title": item["title"], "reason": "file_not_found", "detail": raw_file}
 
-        if not resolved.is_relative_to(repo):
-            return None, {
-                "title": item["title"],
-                "reason": "path_outside_repo",
-                "detail": f"evidence[{idx}].file escapes repository root: {norm_rel}",
-            }
-        if not resolved.is_file():
-            return None, {
-                "title": item["title"],
-                "reason": "file_not_found",
-                "detail": f"evidence[{idx}].file does not exist: {norm_rel}",
-            }
-
-        try:
-            start_line = int(ev["start_line"])
-            end_line = int(ev["end_line"])
-        except (KeyError, TypeError, ValueError):
+        start_line, end_line = ev.get("start_line"), ev.get("end_line")
+        if type(start_line) is not int or type(end_line) is not int:
             return None, {
                 "title": item["title"],
                 "reason": "invalid_line_numbers",
                 "detail": f"evidence[{idx}] requires integer start_line and end_line",
             }
 
-        file_lines = resolved.read_text(encoding="utf-8", errors="replace").splitlines()
         total_lines = len(file_lines)
         if start_line < 1 or end_line < start_line or end_line > total_lines:
             return None, {
@@ -136,7 +161,13 @@ def validate_finding(repo: Path, item: Any, min_confidence: float) -> tuple[dict
             }
 
         actual_slice = "\n".join(file_lines[start_line - 1 : end_line])
-        if normalize_ws(snippet) not in normalize_ws(actual_slice):
+        # In a diff, the snippet must cover the claimed range to establish overlap.
+        if diff:
+            snippet_lf = snippet.replace("\r\n", "\n")
+            matches = actual_slice in (snippet_lf, snippet_lf.removesuffix("\n"))
+        else:
+            matches = normalize_ws(snippet) in normalize_ws(actual_slice)
+        if not matches:
             win_start = max(1, start_line - 15)
             win_end = min(total_lines, end_line + 15)
             nearby_slice = "\n".join(file_lines[win_start - 1 : win_end])
@@ -153,13 +184,33 @@ def validate_finding(repo: Path, item: Any, min_confidence: float) -> tuple[dict
 
         verified_evidence.append(
             {
-                "file": resolved.relative_to(repo).as_posix(),
+                "file": norm_rel,
                 "start_line": start_line,
                 "end_line": end_line,
                 "symbol": ev.get("symbol") or None,
-                "snippet": snippet.rstrip(),
+                "snippet": actual_slice if diff else snippet.rstrip(),
             }
         )
+        if diff:
+            verified_evidence[-1]["side"] = side
+            changed_file = diff.files.get((side, norm_rel), {})
+            in_diff = any(
+                start_line <= end and start <= end_line
+                for start, end in changed_file.get(f"{side}_ranges", [])
+            )
+            anchor = ev.get("change_kind", "line")
+            if anchor == "path" and changed_file.get("status") == "R":
+                verified_evidence[-1]["diff_anchor"] = "path"
+            elif (
+                anchor == "mode" and changed_file.get("old_path") and changed_file.get("new_path")
+                and changed_file["old_mode"] != changed_file["new_mode"]
+            ):
+                verified_evidence[-1]["diff_anchor"] = "mode"
+            elif anchor == "line":
+                verified_evidence[-1]["diff_anchor"] = "line" if in_diff else None
+            else:
+                return None, {"title": item["title"], "reason": "invalid_change_kind", "detail": norm_rel}
+            verified_evidence[-1]["in_diff"] = in_diff
 
     cleaned: dict[str, Any] = {
         "source": source,
@@ -174,6 +225,20 @@ def validate_finding(repo: Path, item: Any, min_confidence: float) -> tuple[dict
         "suggestion": item["suggestion"].strip(),
         "patch_hint": item.get("patch_hint") or None,
     }
+    if diff:
+        reason = item.get("change_reason")
+        if not isinstance(reason, str) or not reason.strip():
+            return None, {
+                "title": item["title"], "reason": "missing_change_reason",
+                "detail": "Explain how the change introduced the issue.",
+            }
+        if not any(ev["diff_anchor"] for ev in verified_evidence):
+            return None, {
+                "title": item["title"], "reason": "missing_changed_evidence",
+                "detail": "Include verified evidence of the line, rename, or mode change that causes the issue.",
+            }
+        cleaned["change_reason"] = reason.strip()
+        cleaned["diff_scope"] = "changed" if verified_evidence[0]["diff_anchor"] else "related"
     cleaned["fingerprint"] = compute_fingerprint(cleaned)
     return cleaned, None
 
@@ -195,59 +260,43 @@ def dedup_findings(findings: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
     return list(best_by_key.values()), duplicates
 
 
-def load_baseline(path: Path) -> set[str]:
-    if not path.is_file():
-        return set()
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if isinstance(data, dict) and isinstance(data.get("fingerprints"), list):
-        return {str(x) for x in data["fingerprints"]}
-    if isinstance(data, list):
-        return {str(x["fingerprint"] if isinstance(x, dict) else x) for x in data}
-    return set()
-
-
-def save_baseline(path: Path, findings: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "version": 1,
-        "count": len(findings),
-        "fingerprints": sorted({f["fingerprint"] for f in findings}),
-        "entries": [
-            {
-                "fingerprint": f["fingerprint"],
-                "severity": f["severity"],
-                "category": f["category"],
-                "title": f["title"],
-                "file": f["evidence"][0]["file"],
-            }
-            for f in findings
-        ],
-    }
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-
 def verify_payload(
     repo: Path,
     payload: Any,
     min_confidence: float = 0.6,
     static_data: dict[str, Any] | None = None,
-    baseline_path: Path | None = None,
-    only_new: bool = False,
-    save_baseline_path: Path | None = None,
+    diff_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if isinstance(payload, list):
         raw_findings = payload
         meta: dict[str, Any] = {}
     elif isinstance(payload, dict):
-        raw_findings = payload.get("findings") or []
+        raw_findings = payload.get("findings")
         meta = {k: v for k, v in payload.items() if k != "findings"}
     else:
         raise ValueError("Input JSON must be an object with 'findings' or a list of findings")
 
+    if not isinstance(raw_findings, list):
+        raise ValueError("findings must be a JSON array")
+    mode = "diff" if diff_context is not None else "full"
+    if meta.get("mode", mode) != mode:
+        raise ValueError("Use --diff-context for diff mode, or omit it for full mode.")
+
+    diff = DiffEvidence(repo, diff_context) if diff_context is not None else None
     valid: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
+    preexisting = 0
     for item in raw_findings:
-        ok, err = validate_finding(repo, item, min_confidence=min_confidence)
+        if diff and isinstance(item, dict) and item.get("attribution") == "preexisting":
+            preexisting += 1
+            continue
+        if diff and isinstance(item, dict) and item.get("attribution", "introduced") != "introduced":
+            rejected.append({
+                "title": str(item.get("title", "")), "reason": "unconfirmed_attribution",
+                "detail": "The reviewer has not confirmed that the change introduced this issue.",
+            })
+            continue
+        ok, err = validate_finding(repo, item, min_confidence=min_confidence, diff=diff)
         if ok is not None:
             valid.append(ok)
         elif err is not None:
@@ -263,28 +312,8 @@ def verify_payload(
         )
     )
 
-    if save_baseline_path is not None:
-        save_baseline(save_baseline_path, deduped)
-
-    baseline_fps = load_baseline(baseline_path) if baseline_path else None
-    resolved_fps: list[str] = []
-    suppressed_existing = 0
-    final_findings: list[dict[str, Any]] = []
-    if baseline_fps is not None:
-        current_fps = {f["fingerprint"] for f in deduped}
-        resolved_fps = sorted(baseline_fps - current_fps)
-        for f in deduped:
-            status = "existing" if f["fingerprint"] in baseline_fps else "new"
-            f["baseline_status"] = status
-            if only_new and status == "existing":
-                suppressed_existing += 1
-                continue
-            final_findings.append(f)
-    else:
-        final_findings = deduped
-
     counts = {sev: 0 for sev in ("critical", "high", "medium", "low")}
-    for f in final_findings:
+    for f in deduped:
         counts[f["severity"]] += 1
 
     static_summary = None
@@ -294,26 +323,52 @@ def verify_payload(
             "tools": static_data.get("tools", []),
         }
 
-    return {
+    result = {
         "repo": repo.as_posix(),
-        "mode": meta.get("mode", "unknown"),
+        "mode": mode,
         "scope": meta.get("scope", ["."]),
         "summary": meta.get("summary", ""),
         "reviewed_units": meta.get("reviewed_units", []),
         "stats": {
             "input_count": len(raw_findings),
-            "verified_count": len(final_findings),
+            "verified_count": len(deduped),
             "rejected_count": len(rejected),
             "duplicate_count": duplicate_count,
-            "suppressed_baseline_count": suppressed_existing,
-            "resolved_baseline_count": len(resolved_fps),
             "by_severity": counts,
         },
         "static_summary": static_summary,
-        "findings": final_findings,
+        "findings": deduped,
         "rejected": rejected,
-        "resolved_fingerprints": resolved_fps,
     }
+    if diff_context is not None:
+        files = diff_context["files"]
+        paths = {item["new_path"] or item["old_path"] for item in files}
+        reviewed = meta.get("reviewed_files", [])
+        if not isinstance(reviewed, list) or any(not isinstance(path, str) or path not in paths for path in reviewed):
+            raise ValueError("reviewed_files must list changed paths (old paths for deletions).")
+        skipped = [
+            {"file": item["new_path"] or item["old_path"], "reason": item["skipped"]}
+            for item in files if item["skipped"]
+        ]
+        unreviewed = sorted(paths - set(reviewed) - {item["file"] for item in skipped})
+        if counts["critical"] or counts["high"]:
+            verdict = "request_changes"
+        elif deduped or rejected or skipped or unreviewed:
+            verdict = "comment"
+        else:
+            verdict = "approve"
+        result["verdict"] = verdict
+        result["stats"]["preexisting_count"] = preexisting
+        result["diff"] = {
+            "base": diff_context["base"],
+            "head": diff_context["head"],
+            "file_count": len(files),
+            "additions": diff_context["additions"],
+            "deletions": diff_context["deletions"],
+            "skipped_files": skipped,
+            "unreviewed_files": unreviewed,
+        }
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -322,29 +377,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--input", required=True, help="Path to candidates JSON")
     parser.add_argument("--static", help="Optional path to run_static.py JSON output")
     parser.add_argument("--min-confidence", type=float, default=0.6, help="Minimum confidence threshold (0-1)")
-    parser.add_argument("--baseline", help="Optional baseline JSON path for new/existing/resolved diffing")
-    parser.add_argument("--only-new", action="store_true", help="Keep only findings not present in --baseline")
-    parser.add_argument("--save-baseline", help="Write verified finding fingerprints to this baseline JSON path")
+    parser.add_argument("--diff-context", help="Path to diff_context.py JSON for MR review")
     parser.add_argument("--out", help="Write verified JSON to file instead of stdout")
     args = parser.parse_args(argv)
+    if not 0 <= args.min_confidence <= 1:
+        parser.error("--min-confidence must be between 0 and 1")
 
     repo = Path(args.repo).resolve()
     if not repo.is_dir():
         print(f"error: repository directory not found: {repo}", file=sys.stderr)
         return 2
 
-    payload = json.loads(Path(args.input).read_text(encoding="utf-8"))
-    static_data = json.loads(Path(args.static).read_text(encoding="utf-8")) if args.static else None
-
-    result = verify_payload(
-        repo=repo,
-        payload=payload,
-        min_confidence=args.min_confidence,
-        static_data=static_data,
-        baseline_path=Path(args.baseline) if args.baseline else None,
-        only_new=args.only_new,
-        save_baseline_path=Path(args.save_baseline) if args.save_baseline else None,
-    )
+    try:
+        payload = json.loads(Path(args.input).read_text(encoding="utf-8-sig"))
+        static_data = json.loads(Path(args.static).read_text(encoding="utf-8-sig")) if args.static else None
+        context = None
+        if args.diff_context:
+            supplied = json.loads(Path(args.diff_context).read_text(encoding="utf-8-sig"))
+            pinned = build_context(repo, supplied["base"], supplied["head"], exact_base=True)
+            pinned["target"] = resolve_commit(repo, supplied["target"])
+            if pinned != supplied:
+                raise ValueError("Diff context does not match the pinned commits. Regenerate it before reviewing.")
+            context = pinned
+        result = verify_payload(repo, payload, args.min_confidence, static_data, context)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        parser.error(str(exc))
     rendered = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
     if args.out:
         out_path = Path(args.out)
