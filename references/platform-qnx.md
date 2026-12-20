@@ -4,4 +4,4 @@
 - 核查 channel、connection、共享内存及 resource manager 上下文的释放与退出顺序。重启后在途请求、失效连接和重新注册均需有确定处理。
 - 对照项目 SDP、目标架构与构建变体，核查实时线程优先级、资源竞争和所用 API 的返回值约定。检查服务停止、对端失联及超时的测试覆盖。
 
-[QNX MsgSend 文档](https://www.qnx.com/developers/docs/8.0/com.qnx.doc.neutrino.lib_ref/topic/m/msgsend.html)
+核对具体 API 行为时，使用项目锁定版本的本地 QNX SDP 手册或内网镜像。

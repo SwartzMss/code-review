@@ -74,7 +74,7 @@ class TestDiffReview(unittest.TestCase):
         self.write("totals.py", "def total(items):\n    return items[0]\n")
         (self.repo / "defaults.py").unlink()
         head = self.commit("remove defaults")
-        self.cli("diff_context.py", "--base", base, "--head", head, "--out", ".review/context.json")
+        self.cli("diff_context.py", "--base", base, "--head", head, "--exact-base", "--out", ".review/context.json")
         context = json.loads((self.repo / ".review/context.json").read_text(encoding="utf-8"))
         files = {item["old_path"]: item for item in context["files"]}
         self.assertEqual(files["totals.py"]["old_ranges"], [[2, 2]])

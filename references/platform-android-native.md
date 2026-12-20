@@ -5,4 +5,4 @@
 - JNI 核查线程绑定、引用作用域、异常和回调清理。检查跨 ABI 的类型转换、对象布局与导出接口。
 - 测试关注服务重启、客户端兼容及目标特有的构建分支。
 
-[Android.bp 官方文档](https://source.android.com/docs/setup/reference/androidbp)
+核对具体构建属性时，使用项目对应 Android 分支的本地构建说明或内网镜像。
