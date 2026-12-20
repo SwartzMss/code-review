@@ -4,7 +4,7 @@
 
 ## 在 Multica 中使用
 
-通过 Multica Skills 导入包含 `SKILL.md`、`references/` 和 `scripts/` 的 ZIP，也可用 `multica skill import --file ./code-review.zip` 导入。使用内网 Git 镜像时，可在支持该镜像的工作区从 URL 导入。将 Skill 挂载到已有的 Multica Agent。
+通过 Multica Skills 导入包含 `SKILL.md`、`references/` 和 `scripts/` 的 ZIP，也可用 `multica skill import --file ./code-review.zip` 导入。将 Skill 挂载到已有的 Multica Agent。
 
 [Instructions 模板](assets/agent-instructions.md)供已有 Agent 按需补充审查偏好。
 
@@ -23,7 +23,7 @@ python scripts/diff_context.py --repo "<LOCAL_REPO>" --base "<DIFF_BASE_SHA>" --
 
 若提供的是目标分支提交和源提交，省略 `--exact-base`，脚本会计算 merge base。后面的命令都使用同一个本地仓库。
 
-默认只读随附规则、仓库规范和获准访问的内网或本地资料。QNX SDP、Android API 和 T-Box 规范可放在项目仓库、内网文档库或本地 SDK 文档目录。无法读取时在报告记录缺口。生成 Markdown 和 SARIF 无需联网，SARIF 的 schema 地址是报告格式标识。
+默认从随附规则、仓库规范和源码开始审查。已有的内网或本地资料可按需补充。只有证据不足以确认具体结论时，才在报告中说明不确定项。生成 Markdown 和 SARIF 无需联网，SARIF 的 schema 地址是报告格式标识。
 
 Agent 按 [项目规范查找方法](references/project-standards.md) 读取基准版本的规范，并追踪改动在上下游的影响。按 [候选结果格式](references/report-template.md) 记录本次 diff 的 `base`、`head` 和 `diff_id`、采用的规范和已审文件。更新提交后需要重新生成审查记录。两种报告都包含实际采用的规范、覆盖状态和合入建议。
 
