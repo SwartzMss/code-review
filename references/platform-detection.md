@@ -18,14 +18,16 @@
 python "<SKILL_DIR>/scripts/project_context.py" --repo "<REPO>" --diff-context .review/diff.json --out .review/project-context.json
 ```
 
-输出分别列出旧侧和新侧的构建配置、平台线索、改动头文件的直接 include 候选和仓库内编译数据库的配置。include 按名称搜索，遇到同名头文件时核对实际 include 路径。条件编译、间接包含和生成头文件需要沿构建配置继续追踪。若输出 `limitations`，按需提高 `--limit` 或直接查看固定提交。构建数据库内各条目保留宏、include 路径和目标选项，命令只作数据读取。
+若使用 CI 产出的 `compile_commands.json`，可额外传入 `--compile-commands <CI_COMPILE_COMMANDS>` 合并到 `head` 侧变体。
+
+输出分别列出旧侧和新侧的构建配置、平台线索、改动头文件的直接与多跳传递 include 候选（`include_candidates` / `transitive_include_candidates`）以及编译数据库的变体标志。include 按名称搜索，遇到同名头文件时核对实际 include 路径。若输出 `limitations`，按需提高 `--limit`、`--include-depth` 或直接查看固定提交。
 
 ## 使用现成的分析结果
 
-先核对 CI 产物的提交及构建目标。适用时导入工具或 CI 已生成的 SARIF 2.1.0，可多次指定 `--sarif`。使用仓库相对 URI 的诊断会进入结果，无法定位的条目单独计数。必要时用 CI 提供的路径映射处理产物。
+先核对 CI 产物的提交及构建目标。适用时导入工具或 CI 已生成的 SARIF 2.1.0，可多次指定 `--sarif`。若 CI 产物带绝对路径或工作区前缀，传 `--strip-prefix` 剥离前缀；传入 `--diff-context` 可自动标记哪些诊断落在变更行内（`in_diff`）。
 
 ```bash
-python "<SKILL_DIR>/scripts/run_static.py" --repo "<REPO>" --sarif "<CI_ARTIFACT>" --out .review/static.json
+python "<SKILL_DIR>/scripts/run_static.py" --repo "<REPO>" --diff-context .review/diff.json --sarif "<CI_ARTIFACT>" --strip-prefix "/builds/org/repo" --out .review/static.json
 ```
 
-对每条诊断复核改动依据及原文。确认后写入候选，生成报告时给 `verify_findings.py` 传 `--static .review/static.json` 以记录导入摘要。导入的诊断和实际编译状态分别记录，编译状态采用目标匹配的 CI 构建结果。
+对每条诊断复核改动依据及原文。确认后写入候选，生成报告时给 `verify_findings.py` 传 `--static .review/static.json`；未处理的高危变更内告警会被自动列入报告提醒。

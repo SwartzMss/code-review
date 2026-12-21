@@ -22,6 +22,10 @@ from urllib.parse import unquote, urlsplit
 TSC_RE = re.compile(r"^(.+?)\((\d+),(\d+)\):\s+(error|warning)\s+(TS\d+):\s+(.+)$")
 GO_VET_RE = re.compile(r"^(.+?\.go):(\d+)(?::\d+)?:\s+(.+)$")
 MYPY_RE = re.compile(r"^(.+?):(\d+)(?::(\d+))?:\s+(error|warning|note):\s+(.+?)(?:\s+\[([^\]]+)\])?$")
+CPPCHECK_RE = re.compile(r"^(.+?):(\d+):(\d+):\s+(error|warning|style|performance|portability|information):\s+([^:]+):\s+(.+)$")
+
+ALLOWED_URI_BASES = {None, "", "%SRCROOT%", "SRCROOT", "PROJECT_DIR", "$CI_PROJECT_DIR", "REPO_ROOT", "GITHUB_WORKSPACE"}
+SARIF_LEVEL_MAP = {"error": "high", "warning": "medium", "note": "low", "none": "low"}
 
 
 def rel_posix(repo: Path, raw_path: str) -> str:
@@ -254,6 +258,28 @@ def parse_cargo_check(repo: Path, stdout: str) -> list[dict[str, Any]]:
     return issues
 
 
+def parse_cppcheck(repo: Path, output: str) -> list[dict[str, Any]]:
+    issues: list[dict[str, Any]] = []
+    sev_map = {"error": "high", "warning": "medium", "performance": "medium", "portability": "medium", "style": "low", "information": "low"}
+    for line in output.splitlines():
+        m = CPPCHECK_RE.match(line.strip())
+        if not m:
+            continue
+        fpath, row, _col, level, code, msg = m.groups()
+        issues.append(
+            {
+                "tool": "cppcheck",
+                "file": rel_posix(repo, fpath),
+                "line": int(row),
+                "end_line": int(row),
+                "severity": sev_map.get(level, "medium"),
+                "rule_id": code or "cppcheck",
+                "message": msg,
+            }
+        )
+    return issues
+
+
 def find_local_semgrep_config(repo: Path) -> str | None:
     for candidate in (".semgrep.yml", ".semgrep.yaml", "semgrep.yml", "semgrep.yaml", ".semgrep"):
         if (repo / candidate).exists():
@@ -261,13 +287,48 @@ def find_local_semgrep_config(repo: Path) -> str | None:
     return None
 
 
-def run_analyzers(repo: Path, files: list[str], timeout: int, semgrep_config: str | None = None) -> dict[str, Any]:
-    target_files = safe_file_list(repo, files)
+def annotate_diff_overlap(result: dict[str, Any], diff_context: dict[str, Any] | None) -> dict[str, Any]:
+    if not diff_context:
+        return result
+    by_new_path = {
+        item["new_path"]: item
+        for item in diff_context.get("files", [])
+        if item.get("new_path")
+    }
+    in_diff_count = 0
+    for issue in result["issues"]:
+        entry = by_new_path.get(issue["file"])
+        if entry is None:
+            issue["in_diff"] = False
+            continue
+        line = int(issue.get("line") or 1)
+        end_line = int(issue.get("end_line") or line)
+        ranges = entry.get("new_ranges") or []
+        overlaps = any(line <= end and start <= end_line for start, end in ranges)
+        issue["in_diff"] = overlaps
+        if overlaps:
+            in_diff_count += 1
+    result["diff_id"] = diff_context.get("diff_id")
+    result["in_diff_count"] = in_diff_count
+    return result
+
+
+def run_analyzers(
+    repo: Path,
+    files: list[str],
+    timeout: int,
+    semgrep_config: str | None = None,
+    diff_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    effective_files = files or ([item["new_path"] for item in diff_context.get("files", []) if item.get("new_path")] if diff_context else [])
+    target_files = safe_file_list(repo, effective_files)
     py_files = [f for f in target_files if f.endswith((".py", ".pyi"))]
     js_files = [f for f in target_files if Path(f).suffix.lower() in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}]
+    cpp_files = [f for f in target_files if Path(f).suffix.lower() in {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"}]
 
     has_py = has_ext(repo, {".py", ".pyi"}, target_files)
     has_js = has_ext(repo, {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}, target_files)
+    has_cpp = has_ext(repo, {".c", ".cc", ".cpp", ".cxx"}, target_files)
     has_go = (repo / "go.mod").is_file() or has_ext(repo, {".go"}, target_files)
     has_rust = (repo / "Cargo.toml").is_file()
     has_tsconfig = (repo / "tsconfig.json").is_file()
@@ -326,6 +387,13 @@ def run_analyzers(repo: Path, files: list[str], timeout: int, semgrep_config: st
             lambda p: parse_cargo_check(repo, p.stdout),
         ),
         (
+            "cppcheck",
+            "cppcheck",
+            has_cpp,
+            ["cppcheck", "--enable=warning,performance,portability", "--template={file}:{line}:1: {severity}: {id}: {message}", "--quiet", "--", *(cpp_files if target_files else ["."])],
+            lambda p: parse_cppcheck(repo, f"{p.stdout}\n{p.stderr}"),
+        ),
+        (
             "semgrep",
             "semgrep",
             resolved_semgrep_cfg is not None,
@@ -347,6 +415,9 @@ def run_analyzers(repo: Path, files: list[str], timeout: int, semgrep_config: st
         if target_files and name == "eslint" and not js_files:
             tool_reports.append({"tool": name, "status": "skipped", "reason": "no_matching_files", "issue_count": 0})
             continue
+        if target_files and name == "cppcheck" and not cpp_files:
+            tool_reports.append({"tool": name, "status": "skipped", "reason": "no_matching_files", "issue_count": 0})
+            continue
         exe = shutil.which(binary)
         if not exe:
             tool_reports.append({"tool": name, "status": "skipped", "reason": "not_installed", "issue_count": 0})
@@ -356,6 +427,9 @@ def run_analyzers(repo: Path, files: list[str], timeout: int, semgrep_config: st
         try:
             proc = run_cmd(resolved_cmd, cwd=repo, timeout=timeout)
             parsed = parser_fn(proc)
+            if target_files:
+                allowed = set(target_files)
+                parsed = [issue for issue in parsed if issue["file"] in allowed]
             all_issues.extend(parsed)
             tool_reports.append(
                 {
@@ -375,20 +449,68 @@ def run_analyzers(repo: Path, files: list[str], timeout: int, semgrep_config: st
                 }
             )
 
-    return {
+    result = {
         "repo": repo.as_posix(),
         "files_filter": target_files,
         "tools": tool_reports,
         "issues": all_issues,
         "total_issues": len(all_issues),
     }
+    return annotate_diff_overlap(result, diff_context)
 
 
-def import_sarif(repo: Path, reports: list[Path], files: list[str]) -> dict[str, Any]:
+def normalize_sarif_path(repo: Path, uri: str, uri_base_id: str | None, strip_prefixes: list[str]) -> str | None:
+    if not uri:
+        return None
+    parsed = urlsplit(uri)
+    if parsed.scheme and parsed.scheme != "file":
+        return None
+    raw_file = unquote(parsed.path)
+    if parsed.scheme == "file" and parsed.netloc:
+        raw_file = f"//{parsed.netloc}{raw_file}"
+    # On Windows file:///C:/... produces /C:/...
+    if re.match(r"^/[A-Za-z]:/", raw_file):
+        raw_file = raw_file[1:]
+    norm = raw_file.replace("\\", "/")
+
+    stripped = False
+    prefixes = [p.replace("\\", "/").rstrip("/") for p in strip_prefixes if p]
+    repo_posix = repo.as_posix().rstrip("/")
+    if repo_posix and repo_posix not in prefixes:
+        prefixes.append(repo_posix)
+    for prefix in sorted(prefixes, key=len, reverse=True):
+        if norm == prefix:
+            return None
+        if norm.startswith(prefix + "/"):
+            norm = norm[len(prefix) + 1 :]
+            stripped = True
+            break
+
+    if parsed.scheme == "file" and not stripped:
+        return None
+    if not stripped and uri_base_id not in ALLOWED_URI_BASES:
+        return None
+
+    path = posixpath.normpath(norm).lstrip("./")
+    if path in {"", ".", ".."} or path.startswith(("/", "../")) or ":" in path:
+        return None
+    return path
+
+
+def import_sarif(
+    repo: Path,
+    reports: list[Path],
+    files: list[str],
+    *,
+    strip_prefixes: list[str] | None = None,
+    diff_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Read existing CI analysis artifacts without launching analyzers."""
     tools = []
     issues = []
-    paths = set(files)
+    effective_files = files or ([item["new_path"] for item in diff_context.get("files", []) if item.get("new_path")] if diff_context else [])
+    paths = set(effective_files)
+    prefixes = strip_prefixes or []
     for report in reports:
         data = json.loads(report.read_text(encoding="utf-8-sig"))
         if data.get("version") != "2.1.0" or not isinstance(data.get("runs"), list):
@@ -402,35 +524,57 @@ def import_sarif(repo: Path, reports: list[Path], files: list[str]) -> dict[str,
                 location = locations[0].get("physicalLocation", {}) if locations else {}
                 artifact = location.get("artifactLocation", {})
                 uri = artifact.get("uri", "")
-                parsed = urlsplit(uri)
-                file = unquote(parsed.path)
-                path = posixpath.normpath(file.replace("\\", "/")) if file else ""
-                line = location.get("region", {}).get("startLine", 0)
-                if (path in {"", ".", ".."} or path.startswith(("/", "../")) or ":" in path
-                        or parsed.scheme or parsed.netloc or artifact.get("uriBaseId") not in (None, "%SRCROOT%")
-                        or not isinstance(line, int) or line < 1):
+                path = normalize_sarif_path(repo, uri, artifact.get("uriBaseId"), prefixes)
+                region = location.get("region", {})
+                line = region.get("startLine", 0)
+                end_line = region.get("endLine", line)
+                if path is None or not isinstance(line, int) or line < 1:
                     unmapped += 1
                     continue
                 if paths and path not in paths:
                     continue
+                if not isinstance(end_line, int) or end_line < line:
+                    end_line = line
                 message = result.get("message", {})
-                issues.append({"tool": tool, "file": path, "line": line,
-                               "rule": result.get("ruleId", ""), "severity": result.get("level", "warning"),
-                               "message": message.get("text") or message.get("markdown", "")})
-            tools.append({"tool": tool, "status": "imported", "artifact": report.name,
-                          "issue_count": len(issues) - before, "unmapped_count": unmapped})
-    return {"repo": repo.as_posix(), "files_filter": sorted(paths), "tools": tools,
-            "issues": issues, "total_issues": len(issues)}
+                level = str(result.get("level") or "warning").lower()
+                rule_id = result.get("ruleId") or tool
+                issues.append({
+                    "tool": tool,
+                    "file": path,
+                    "line": line,
+                    "end_line": end_line,
+                    "rule_id": rule_id,
+                    "severity": SARIF_LEVEL_MAP.get(level, "medium"),
+                    "message": message.get("text") or message.get("markdown", ""),
+                })
+            tools.append({
+                "tool": tool,
+                "status": "imported",
+                "artifact": report.name,
+                "issue_count": len(issues) - before,
+                "unmapped_count": unmapped,
+            })
+    result = {
+        "repo": repo.as_posix(),
+        "files_filter": sorted(paths),
+        "tools": tools,
+        "issues": issues,
+        "total_issues": len(issues),
+    }
+    return annotate_diff_overlap(result, diff_context)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run allowlisted read-only static analyzers.")
     parser.add_argument("--repo", default=".", help="Path to target repository")
     parser.add_argument("--files", nargs="*", default=[], help="Optional list of changed relative file paths")
+    parser.add_argument("--diff-context", type=Path, help="Optional diff_context.py JSON to scope and annotate in-diff issues")
     parser.add_argument("--timeout", type=int, default=60, help="Timeout per tool in seconds")
     parser.add_argument("--semgrep-config", help="Explicit Semgrep config path or registry ID (local-only by default)")
     parser.add_argument("--sarif", action="append", type=Path, default=[],
                         help="Import an existing SARIF report without running analyzers. Repeat for multiple reports.")
+    parser.add_argument("--strip-prefix", action="append", default=[],
+                        help="CI runner workspace prefix to strip from SARIF file URIs (repeatable)")
     parser.add_argument("--out", help="Write normalized JSON to file instead of stdout")
     args = parser.parse_args(argv)
 
@@ -440,10 +584,17 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
+        diff_data = json.loads(args.diff_context.read_text(encoding="utf-8-sig")) if args.diff_context else None
         if args.sarif:
-            result = import_sarif(repo, args.sarif, args.files)
+            result = import_sarif(
+                repo, args.sarif, args.files,
+                strip_prefixes=args.strip_prefix, diff_context=diff_data,
+            )
         else:
-            result = run_analyzers(repo, files=args.files, timeout=args.timeout, semgrep_config=args.semgrep_config)
+            result = run_analyzers(
+                repo, files=args.files, timeout=args.timeout,
+                semgrep_config=args.semgrep_config, diff_context=diff_data,
+            )
     except (OSError, ValueError, AttributeError, TypeError, KeyError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

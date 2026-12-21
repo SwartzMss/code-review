@@ -52,9 +52,11 @@
 ```
 
 - `title`、`description`、`trigger_path`、`suggestion` 为必填。置信度范围为 0 到 1，默认阈值为 0.6。严重度为 `critical`、`high`、`medium` 或 `low`。
-- `source` 可为 `agent`、`static` 或 `arch`。`category` 可为 `logic`、`security`、`concurrency`、`perf`、`arch`、`spec` 或 `static`。按需填写 `rule_id`、`patch_hint` 和证据的 `symbol`。
-- 第一条证据是主位置。MR 的 `side` 默认为 `new`，删除行用 `old`。路径使用对应 Git 提交中的仓库相对路径，行号从 1 开始，区间两端均包含。提交完整原文行并保留缩进。
-- MR 候选必须给出 `change_reason`，且证据中至少有一个依据落在增删行上。确认是重命名或文件模式改变引发的回归时，可在相应证据中填写 `"change_kind": "path"` 或 `"change_kind": "mode"`。归因默认为 `introduced`，存量问题可省略或标为 `preexisting`，待确认的候选标为 `uncertain`。
+- `source` 可为 `agent`、`static`、`arch`、`red` 或 `adversarial`。`category` 可为 `logic`、`security`、`concurrency`、`perf`、`arch`、`spec` 或 `static`。按需填写 `rule_id`、`patch_hint` 和证据的 `symbol`。
+- 第一条证据是主位置。MR 的 `side` 默认为 `new`，删除行用 `old`。路径使用对应 Git 提交中的仓库相对路径，行号从 1 开始，区间两端均包含。提交原文行（首尾空白按行规范化校验，跨多行须与区间行数一致）。
+- MR 候选必须给出 `change_reason`，且证据中至少有一个依据落在增删行上。确认是重命名或文件模式改变引发的回归时，可在相应证据中填写 `"change_kind": "path"` 或 `"change_kind": "mode"`。归因默认为 `introduced`，存量问题可省略或标为 `preexisting`，待确认的候选标为 `uncertain`（校验器核对证据后将其保留在 `uncertain_findings` 中供人工确认，而非丢弃）。
+- 若触发红蓝对抗复核，可填写 `disposition`（`confirmed`、`dismissed`、`uncertain`）与 `defense`（`reason` 及可被固定提交核验的 `counter_evidence` 列表）；僵持项可用 `open_question` 说明待拍板的外部前提。`dismissed` 项必须提供真实的 `counter_evidence`，否则会被校验器拦截。详见 [红蓝对抗复核](adversarial-review.md)。
+- 若对被标记为 `patch_too_large` 的大文件已通过 `--extract-patch` 分片核对完成，可在顶层同时传入 `"reviewed_large_files": ["..."]` 和 `"reviewed_files"` 解除覆盖缺失限制。
 - `full` 可提供 `scope` 和 `reviewed_units`，证据使用当前检出文件，省略 `side`、`attribution` 与 `change_reason`。
 - `reviewed_standards` 记录实际用于审查的项目文件和约定。每个条目填仓库相对路径 `file` 和简短的 `applied`，找不到适用规范时填 `[]`。校验器检查来源存在于 diff 基准或全仓检出版本。Markdown 会列出来源及约定，SARIF 写入运行级 `properties.reviewedStandards`。
 

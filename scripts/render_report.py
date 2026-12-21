@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render verified code review findings to Markdown or SARIF 2.1.0.
+"""Render verified code review findings to Markdown, SARIF 2.1.0, or GitLab MR comments JSON.
 
 Zero third-party dependencies (Python 3.10+ stdlib only).
 """
@@ -14,6 +14,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
+
+SKILL_VERSION = "0.6.0"
 
 SARIF_LEVEL = {
     "critical": "error",
@@ -38,6 +40,10 @@ COVERAGE_LABEL = {
 INCOMPLETE_COVERAGE = {"partial", "unreviewed"}
 
 
+def fence_for(text: str) -> str:
+    return "`" * max(3, 1 + max((len(m) for m in re.findall(r"`+", text)), default=0))
+
+
 def coverage_message(coverage: dict[str, Any], file_count: int) -> str:
     return (
         f"{COVERAGE_LABEL[coverage['status']]}（已审查 {coverage['reviewed_count']}/{file_count}，"
@@ -45,11 +51,66 @@ def coverage_message(coverage: dict[str, Any], file_count: int) -> str:
     )
 
 
+def render_evidence_lines(evidence: list[dict[str, Any]], *, label: str = "证据链", indent: str = "") -> list[str]:
+    lines = [f"{indent}- **{label}**"]
+    for ev in evidence:
+        sym = f" (`{ev['symbol']}`)" if ev.get("symbol") else ""
+        side_label = {"old": "（旧侧）", "new": "（新侧）"}.get(ev.get("side"), "")
+        lines.append(f"{indent}  - `{ev['file']}:{ev['start_line']}-{ev['end_line']}`{side_label}{sym}")
+        snippet = str(ev.get("snippet", ""))
+        fence = fence_for(snippet)
+        lines.append(f"{indent}    {fence}text")
+        lines.extend(f"{indent}    {line}" for line in snippet.splitlines())
+        lines.append(f"{indent}    {fence}")
+    return lines
+
+
+def render_finding_item(idx: int, f: dict[str, Any], *, uncertain: bool = False) -> list[str]:
+    badge = SEVERITY_BADGE.get(f.get("severity", "medium"), "MEDIUM")
+    prefix = "[待确认] " if uncertain else ""
+    rule = f"`{f['rule_id']}`" if f.get("rule_id") else "-"
+    lines = [
+        f"### {idx}. [{badge}] {prefix}{f['title']}",
+        "",
+        f"- **类别**: `{f.get('category', 'logic')}` | **置信度**: `{f.get('confidence', 0):.2f}` | **规则**: {rule} | **指纹**: `{f.get('fingerprint', '')}`",
+        f"- **根因**: {f['description']}",
+        f"- **触发路径**: {f['trigger_path']}",
+    ]
+    if f.get("change_reason"):
+        location = "改动位置" if f.get("diff_scope") == "changed" else "受影响位置"
+        lines.append(f"- **改动归因**（{location}） {f['change_reason']}")
+    if f.get("open_question"):
+        lines.append(f"- **待确认焦点**: {f['open_question']}")
+    lines.extend(render_evidence_lines(f.get("evidence") or []))
+    defense = f.get("defense")
+    if isinstance(defense, dict):
+        lines.append(f"- **反证 / 防御核查**: {defense['reason']}")
+        if defense.get("counter_evidence"):
+            lines.extend(render_evidence_lines(defense["counter_evidence"], label="反证依据"))
+    lines.append(f"- **修复建议**: {f['suggestion']}")
+    if f.get("patch_hint"):
+        hint = str(f["patch_hint"])
+        fence = fence_for(hint)
+        lines.append(f"  {fence}text")
+        lines.extend(f"  {line}" for line in hint.splitlines())
+        lines.append(f"  {fence}")
+    lines.append("")
+    return lines
+
+
 def render_markdown(data: dict[str, Any]) -> str:
     stats = data.get("stats") or {}
     sev = stats.get("by_severity") or {}
     findings = data.get("findings") or []
+    uncertain = data.get("uncertain_findings") or []
+    dismissed = data.get("dismissed") or []
     scope = ", ".join(f"`{s}`" for s in (data.get("scope") or ["."]))
+
+    filter_parts = [f"驳回 {stats.get('rejected_count', 0)}", f"去重 {stats.get('duplicate_count', 0)}"]
+    if stats.get("uncertain_count", 0):
+        filter_parts.append(f"待确认 {stats['uncertain_count']}")
+    if stats.get("dismissed_count", 0):
+        filter_parts.append(f"反证过滤 {stats['dismissed_count']}")
 
     lines = [
         "# Code Review Report",
@@ -59,8 +120,14 @@ def render_markdown(data: dict[str, Any]) -> str:
         f"| 模式 | `{data.get('mode', 'unknown')}` |",
         f"| 范围 | {scope} |",
         f"| 已校验发现 | **{stats.get('verified_count', len(findings))}** (Critical: {sev.get('critical', 0)}, High: {sev.get('high', 0)}, Medium: {sev.get('medium', 0)}, Low: {sev.get('low', 0)}) |",
-        f"| 校验过滤 | 驳回 {stats.get('rejected_count', 0)} / 去重 {stats.get('duplicate_count', 0)} |",
+        f"| 校验过滤 | {' / '.join(filter_parts)} |",
     ]
+    adv = stats.get("adversarial")
+    if isinstance(adv, dict):
+        lines.append(
+            f"| 对抗复核 | 确认 {adv.get('confirmed_count', 0)} / 已证伪 {adv.get('dismissed_count', 0)} / 待确认 {adv.get('uncertain_count', 0)} / 驳回反证 {adv.get('rejected_dismissals_count', 0)} |"
+        )
+
     diff = data.get("diff") or {}
     coverage = diff.get("coverage") or {}
     if diff:
@@ -138,38 +205,42 @@ def render_markdown(data: dict[str, Any]) -> str:
         lines.append("未发现达到置信度阈值的有效问题。")
     else:
         for idx, f in enumerate(findings, start=1):
-            badge = SEVERITY_BADGE.get(f.get("severity", "medium"), "MEDIUM")
-            rule = f"`{f['rule_id']}`" if f.get("rule_id") else "-"
-            lines.extend(
-                [
-                    f"### {idx}. [{badge}] {f['title']}",
-                    "",
-                    f"- **类别**: `{f.get('category', 'logic')}` | **置信度**: `{f.get('confidence', 0):.2f}` | **规则**: {rule} | **指纹**: `{f.get('fingerprint', '')}`",
-                    f"- **根因**: {f['description']}",
-                    f"- **触发路径**: {f['trigger_path']}",
-                ]
+            lines.extend(render_finding_item(idx, f))
+
+    if uncertain:
+        lines.extend(["", "## 待人工确认项", ""])
+        for idx, f in enumerate(uncertain, start=1):
+            lines.extend(render_finding_item(idx, f, uncertain=True))
+
+    unaddressed_static = data.get("unaddressed_static_in_diff") or []
+    if unaddressed_static:
+        lines.extend(["", "## 未处理的变更内静态高危告警", ""])
+        for item in unaddressed_static:
+            lines.append(
+                f"- `{item['file']}:{item['line']}-{item['end_line']}` [{item['tool']} / `{item['rule_id']}`] {item['message']}"
             )
-            if f.get("change_reason"):
-                location = "改动位置" if f["diff_scope"] == "changed" else "受影响位置"
-                lines.append(f"- **改动归因**（{location}） {f['change_reason']}")
-            lines.append("- **证据链**")
-            for ev in f.get("evidence") or []:
-                sym = f" (`{ev['symbol']}`)" if ev.get("symbol") else ""
-                side_label = {"old": "（旧侧）", "new": "（新侧）"}.get(ev.get("side"), "")
-                lines.append(f"  - `{ev['file']}:{ev['start_line']}-{ev['end_line']}`{side_label}{sym}")
-                snippet = str(ev.get("snippet", ""))
-                fence = "`" * max(3, 1 + max(map(len, re.findall(r"`+", snippet)), default=0))
-                lines.append(f"    {fence}text")
-                lines.extend(f"    {line}" for line in snippet.splitlines())
-                lines.append(f"    {fence}")
-            lines.append(f"- **修复建议**: {f['suggestion']}")
-            if f.get("patch_hint"):
-                lines.extend(["  ```text", f"  {f['patch_hint']}", "  ```"])
-            lines.append("")
+
+    if dismissed:
+        lines.extend([
+            "",
+            "<details>",
+            f"<summary>已证伪候选项（{len(dismissed)} 条，已通过反证校验）</summary>",
+            "",
+        ])
+        for idx, item in enumerate(dismissed, start=1):
+            defense = item.get("defense") or {}
+            ev0 = (item.get("evidence") or [{}])[0]
+            loc = f"`{ev0.get('file', '?')}:{ev0.get('start_line', 0)}`"
+            lines.append(f"- **{idx}. {item['title']}**（{loc}）")
+            lines.append(f"  - 反证结论: {defense.get('reason', '-')}")
+            for cev in defense.get("counter_evidence") or []:
+                side_label = {"old": "（旧侧）", "new": "（新侧）"}.get(cev.get("side"), "")
+                lines.append(f"  - 反证代码: `{cev['file']}:{cev['start_line']}-{cev['end_line']}`{side_label}")
+        lines.extend(["</details>"])
 
     units = data.get("reviewed_units") or []
     if units:
-        lines.extend(["## 已审查单元", ""])
+        lines.extend(["", "## 已审查单元", ""])
         for u in units:
             msum = f" — {u['module_summary']}" if u.get("module_summary") else ""
             lines.append(f"- `{u.get('name', u.get('id', 'unit'))}` ({len(u.get('files') or [])} files){msum}")
@@ -257,6 +328,10 @@ def render_sarif(data: dict[str, Any]) -> str:
                 "source": f.get("source"),
             },
         }
+        if f.get("disposition"):
+            res["properties"]["disposition"] = f["disposition"]
+        if f.get("defense"):
+            res["properties"]["defense"] = f["defense"]
         if f.get("diff_scope"):
             res["properties"]["diffScope"] = f["diff_scope"]
             res["properties"]["changeReason"] = f["change_reason"]
@@ -272,7 +347,7 @@ def render_sarif(data: dict[str, Any]) -> str:
                 "tool": {
                     "driver": {
                         "name": "code-review-skill",
-                        "version": "0.1.0",
+                        "version": SKILL_VERSION,
                         "informationUri": "https://github.com/SwartzMss/code-review",
                         "rules": list(rules_map.values()),
                     }
@@ -282,14 +357,23 @@ def render_sarif(data: dict[str, Any]) -> str:
         ],
     }
     run = sarif["runs"][0]
+    props = run.setdefault("properties", {})
     if "reviewed_standards" in data:
-        run["properties"] = {"reviewedStandards": data["reviewed_standards"]}
+        props["reviewedStandards"] = data["reviewed_standards"]
     if "platform_coverage" in data:
-        run.setdefault("properties", {})["platformCoverage"] = data["platform_coverage"]
+        props["platformCoverage"] = data["platform_coverage"]
     if data.get("static_summary"):
-        run.setdefault("properties", {})["staticAnalysis"] = data["static_summary"]
+        props["staticAnalysis"] = data["static_summary"]
+    if data.get("uncertain_findings"):
+        props["uncertainFindings"] = data["uncertain_findings"]
+    if data.get("dismissed"):
+        props["dismissedFindings"] = data["dismissed"]
+    if data.get("unaddressed_static_in_diff"):
+        props["unaddressedStaticInDiff"] = data["unaddressed_static_in_diff"]
+    if (data.get("stats") or {}).get("adversarial"):
+        props["adversarialSummary"] = data["stats"]["adversarial"]
     if diff:
-        run.setdefault("properties", {}).update({"verdict": data["verdict"], "diff": diff})
+        props.update({"verdict": data["verdict"], "diff": diff})
         coverage = diff.get("coverage") or {}
         if coverage.get("status") in INCOMPLETE_COVERAGE:
             run["invocations"] = [{
@@ -299,18 +383,91 @@ def render_sarif(data: dict[str, Any]) -> str:
                     "message": {"text": coverage_message(coverage, diff["file_count"])},
                 }],
             }]
+    if not props:
+        del run["properties"]
     return json.dumps(sarif, ensure_ascii=False, indent=2) + "\n"
 
 
+def render_gitlab_comments(data: dict[str, Any]) -> str:
+    """Render verified findings and uncertain items as GitLab MR discussion JSON payloads."""
+    diff = data.get("diff") or {}
+    discussions: list[dict[str, Any]] = []
+
+    items = [
+        *((f, False) for f in (data.get("findings") or [])),
+        *((f, True) for f in (data.get("uncertain_findings") or [])),
+    ]
+    for f, is_uncertain in items:
+        evidence = f.get("evidence") or []
+        if not evidence:
+            continue
+        primary = evidence[0]
+        badge = SEVERITY_BADGE.get(f.get("severity", "medium"), "MEDIUM")
+        prefix = "[待确认] " if is_uncertain else ""
+        body_lines = [
+            f"**[{badge}] {prefix}{f['title']}**",
+            "",
+            f"- **根因**: {f['description']}",
+            f"- **触发路径**: {f['trigger_path']}",
+        ]
+        if f.get("change_reason"):
+            body_lines.append(f"- **改动归因**: {f['change_reason']}")
+        if f.get("open_question"):
+            body_lines.append(f"- **待确认焦点**: {f['open_question']}")
+        body_lines.append(f"- **修复建议**: {f['suggestion']}")
+        if f.get("patch_hint"):
+            hint = str(f["patch_hint"])
+            fence = fence_for(hint)
+            body_lines.extend(["", f"{fence}text", hint, fence])
+
+        payload: dict[str, Any] = {
+            "body": "\n".join(body_lines),
+            "severity": f.get("severity"),
+            "disposition": f.get("disposition", "uncertain" if is_uncertain else "confirmed"),
+            "fingerprint": f.get("fingerprint"),
+        }
+        if diff.get("base") and diff.get("head"):
+            side = primary.get("side", "new")
+            position: dict[str, Any] = {
+                "position_type": "text",
+                "base_sha": diff["base"],
+                "start_sha": diff["base"],
+                "head_sha": diff["head"],
+            }
+            if side == "old":
+                position["old_path"] = primary["file"]
+                position["old_line"] = primary["start_line"]
+            else:
+                position["new_path"] = primary["file"]
+                position["new_line"] = primary["start_line"]
+            payload["position"] = position
+        else:
+            payload["file"] = primary["file"]
+            payload["line"] = primary["start_line"]
+        discussions.append(payload)
+
+    output = {
+        "verdict": data.get("verdict"),
+        "summary_note": render_markdown(data),
+        "discussions": discussions,
+    }
+    return json.dumps(output, ensure_ascii=False, indent=2) + "\n"
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Render verified review findings to Markdown or SARIF 2.1.0.")
+    parser = argparse.ArgumentParser(description="Render verified review findings to Markdown, SARIF 2.1.0, or GitLab MR comments.")
     parser.add_argument("--input", required=True, help="Path to verified findings JSON")
-    parser.add_argument("--format", choices=["markdown", "sarif"], default="markdown")
+    parser.add_argument("--format", choices=["markdown", "sarif", "gitlab-comments"], default="markdown")
     parser.add_argument("--out", help="Write output to file instead of stdout")
     args = parser.parse_args(argv)
 
-    data = json.loads(Path(args.input).read_text(encoding="utf-8"))
-    rendered = render_markdown(data) if args.format == "markdown" else render_sarif(data)
+    data = json.loads(Path(args.input).read_text(encoding="utf-8-sig"))
+    if args.format == "markdown":
+        rendered = render_markdown(data)
+    elif args.format == "sarif":
+        rendered = render_sarif(data)
+    else:
+        rendered = render_gitlab_comments(data)
 
     if args.out:
         out_path = Path(args.out)

@@ -11,7 +11,9 @@ SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import diff_context
+import project_context
 import render_report
+import run_static
 import verify_findings
 
 
@@ -384,3 +386,211 @@ class TestDiffReview(unittest.TestCase):
         self.assertEqual(result["findings"][0]["fingerprint"], result["findings"][1]["fingerprint"])
         sarif_results = json.loads(render_report.render_sarif(result))["runs"][0]["results"]
         self.assertNotEqual(sarif_results[0]["partialFingerprints"], sarif_results[1]["partialFingerprints"])
+
+    def test_uncertain_finding_preserved_and_verified(self) -> None:
+        self.write("handler.py", "def handle(user_id, item_id):\n    return delete_item(item_id)\n")
+        base = self.commit("base")
+        self.write("handler.py", "def handle(user_id, item_id):\n    return delete_item(item_id, force=True)\n")
+        head = self.commit("add force delete")
+        context = diff_context.build_context(self.repo, base, head)
+        valid_uncertain = self.candidate(
+            [self.evidence("handler.py", 2, "    return delete_item(item_id, force=True)")],
+            source="red",
+            attribution="uncertain",
+            open_question="Need to confirm whether upstream gateway checks item ownership.",
+        )
+        invalid_uncertain = self.candidate(
+            [self.evidence("handler.py", 2, "nonexistent()")],
+            attribution="uncertain",
+        )
+        result = verify_findings.verify_payload(self.repo, {
+            "diff": self.diff_binding(context),
+            "reviewed_files": ["handler.py"],
+            "findings": [valid_uncertain, invalid_uncertain],
+        }, diff_context=context)
+        self.assertEqual(result["verdict"], "comment")
+        self.assertEqual(result["stats"]["verified_count"], 0)
+        self.assertEqual(result["stats"]["uncertain_count"], 1)
+        self.assertEqual(result["stats"]["rejected_count"], 1)
+        self.assertEqual(result["uncertain_findings"][0]["attribution"], "uncertain")
+        md = render_report.render_markdown(result)
+        self.assertIn("待人工确认项", md)
+        self.assertIn("Need to confirm whether upstream gateway", md)
+        sarif = json.loads(render_report.render_sarif(result))
+        self.assertEqual(len(sarif["runs"][0]["properties"]["uncertainFindings"]), 1)
+        gl = json.loads(render_report.render_gitlab_comments(result))
+        self.assertEqual(len(gl["discussions"]), 1)
+        self.assertIn("[待确认]", gl["discussions"][0]["body"])
+        self.assertEqual(gl["discussions"][0]["position"]["new_line"], 2)
+
+    def test_adversarial_dismissed_requires_verified_counter_evidence(self) -> None:
+        self.write("routes.py", "def endpoint(user, oid):\n    check_owner(user, oid)\n    return remove_order(oid)\n")
+        self.write("orders.py", "def remove_order(oid):\n    return db_remove(oid)\n")
+        base = self.commit("base")
+        self.write("orders.py", "def remove_order(oid):\n    return db_force_remove(oid)\n")
+        self.commit("update remove")
+        context = diff_context.build_context(self.repo, base)
+        dismissed_ok = self.candidate(
+            [self.evidence("orders.py", 2, "    return db_force_remove(oid)")],
+            source="red",
+            disposition="dismissed",
+            defense={
+                "basis": "guarded_upstream",
+                "reason": "Caller checks ownership before invoking remove_order.",
+                "counter_evidence": [
+                    self.evidence("routes.py", 2, "    check_owner(user, oid)"),
+                ],
+            },
+        )
+        dismissed_fake = self.candidate(
+            [self.evidence("orders.py", 2, "    return db_force_remove(oid)")],
+            source="red",
+            disposition="dismissed",
+            defense={
+                "reason": "Claimed guard that does not exist.",
+                "counter_evidence": [
+                    self.evidence("routes.py", 2, "    nonexistent_guard()"),
+                ],
+            },
+        )
+        clean = verify_findings.verify_payload(self.repo, {
+            "diff": self.diff_binding(context),
+            "reviewed_files": ["orders.py"],
+            "findings": [dismissed_ok],
+        }, diff_context=context)
+        self.assertEqual(clean["verdict"], "approve")
+        self.assertEqual(clean["stats"]["dismissed_count"], 1)
+        self.assertEqual(clean["stats"]["adversarial"]["dismissed_count"], 1)
+        self.assertIn("已证伪候选项", render_report.render_markdown(clean))
+
+        tampered = verify_findings.verify_payload(self.repo, {
+            "diff": self.diff_binding(context),
+            "reviewed_files": ["orders.py"],
+            "findings": [dismissed_fake],
+        }, diff_context=context)
+        self.assertEqual(tampered["verdict"], "comment")
+        self.assertEqual(tampered["stats"]["dismissed_count"], 0)
+        self.assertEqual(tampered["stats"]["adversarial"]["rejected_dismissals_count"], 1)
+        self.assertEqual(tampered["rejected"][0]["reason"], "snippet_mismatch")
+
+    def test_diff_snippet_tolerates_indentation_and_checks_line_count(self) -> None:
+        self.write("calc.py", "def f(x):\n    return x + 1\n")
+        base = self.commit("base")
+        self.write("calc.py", "def f(x):\n    return x + 2\n")
+        self.commit("bump")
+        context = diff_context.build_context(self.repo, base)
+        stripped_indent = self.candidate([self.evidence("calc.py", 2, "return x + 2")])
+        bad_span = self.candidate([{"file": "calc.py", "start_line": 1, "end_line": 2, "snippet": "return x + 2", "side": "new"}])
+        result = verify_findings.verify_payload(self.repo, {
+            "diff": self.diff_binding(context),
+            "reviewed_files": ["calc.py"],
+            "findings": [stripped_indent, bad_span],
+        }, diff_context=context)
+        self.assertEqual(result["stats"]["verified_count"], 1)
+        self.assertEqual(result["findings"][0]["evidence"][0]["snippet"], "    return x + 2")
+        self.assertEqual(result["rejected"][0]["reason"], "snippet_mismatch")
+
+    def test_diff_triage_and_large_patch_chunking(self) -> None:
+        self.write("auth.py", "def login(u):\n    return True\n")
+        self.write("blob.txt", "line\n")
+        base = self.commit("base")
+        self.write("auth.py", "def login(u, token):\n    return check_jwt(token)\n")
+        self.write("blob.txt", "".join(f"row {i} payload\n" for i in range(10000)))
+        head = self.commit("auth and large text")
+        context = diff_context.build_context(self.repo, base, head)
+        self.assertTrue(context["triage"]["adversarial_recommended"])
+        self.assertIn("security_boundary", context["triage"]["adversarial_triggers"])
+        files = {item["new_path"]: item for item in context["files"]}
+        self.assertEqual(files["blob.txt"]["skipped"], "patch_too_large")
+
+        chunk = diff_context.extract_file_patch(self.repo, base, head, "blob.txt", exact_base=True, offset=0, max_bytes=512)
+        self.assertTrue(chunk["has_more"])
+        self.assertGreater(chunk["total_bytes"], 512)
+
+        verified = verify_findings.verify_payload(self.repo, {
+            "diff": self.diff_binding(context),
+            "reviewed_files": ["auth.py", "blob.txt"],
+            "reviewed_large_files": ["blob.txt"],
+            "findings": [],
+        }, diff_context=context)
+        self.assertEqual(verified["diff"]["coverage"]["status"], "complete")
+        self.assertEqual(verified["verdict"], "approve")
+
+    def test_project_context_transitive_includes_and_external_compile_commands(self) -> None:
+        (self.repo / "src").mkdir()
+        self.write("src/base.h", "int api(int x);\n")
+        self.write("src/mid.h", '#include "base.h"\n')
+        self.write("src/impl.cpp", '#include "mid.h"\nint run() { return api(1); }\n')
+        base = self.commit("base")
+        self.write("src/base.h", "int api(int x, int y);\n")
+        head = self.commit("update api")
+        ext_db = self.repo / ".review/ci_compile_commands.json"
+        ext_db.parent.mkdir(parents=True)
+        ext_db.write_text(json.dumps([
+            {"file": "src/impl.cpp", "arguments": ["qcc", "-Vgcc_ntoaarch64le", "-D__QNXNTO__", "-fno-exceptions", "src/impl.cpp"]},
+        ]), encoding="utf-8")
+        diff = diff_context.build_context(self.repo, base, head, exact_base=True)
+        diff_file = self.repo / ".review/diff.json"
+        diff_file.write_text(json.dumps(diff), encoding="utf-8")
+        self.cli(
+            "project_context.py",
+            "--diff-context", str(diff_file),
+            "--compile-commands", str(ext_db),
+            "--out", ".review/proj.json",
+        )
+        data = json.loads((self.repo / ".review/proj.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["new"]["transitive_include_candidates"]["src/base.h"]["files"], ["src/impl.cpp"])
+        variants = data["new"]["compilation_variants"]["ci_compile_commands.json"]
+        self.assertEqual(variants[0]["defines"], ["__QNXNTO__"])
+        self.assertIn("-fno-exceptions", variants[0]["target_flags"])
+        self.assertIn("-Vgcc_ntoaarch64le", variants[0]["target_flags"])
+
+    def test_unaddressed_high_static_in_diff_triggers_comment(self) -> None:
+        (self.repo / "src").mkdir()
+        self.write("src/app.py", "def f():\n    return 1\n")
+        base = self.commit("base")
+        self.write("src/app.py", "import os\ndef f(x):\n    return os.system(x)\n")
+        head = self.commit("shell call")
+        context = diff_context.build_context(self.repo, base, head, exact_base=True)
+        sarif = self.repo / ".review/ci.sarif"
+        sarif.parent.mkdir(parents=True)
+        sarif.write_text(json.dumps({
+            "version": "2.1.0",
+            "runs": [{
+                "tool": {"driver": {"name": "semgrep"}},
+                "results": [{
+                    "ruleId": "python.lang.security.audit.os-system",
+                    "level": "error",
+                    "message": {"text": "Avoid os.system with untrusted input."},
+                    "locations": [{"physicalLocation": {
+                        "artifactLocation": {"uri": "file:///ci/runner/work/src/app.py"},
+                        "region": {"startLine": 3, "endLine": 3},
+                    }}],
+                }],
+            }],
+        }), encoding="utf-8")
+        static_res = run_static.import_sarif(
+            self.repo, [sarif], [], strip_prefixes=["/ci/runner/work"], diff_context=context,
+        )
+        self.assertEqual(static_res["in_diff_count"], 1)
+        self.assertEqual(static_res["issues"][0]["rule_id"], "python.lang.security.audit.os-system")
+
+        unaddressed = verify_findings.verify_payload(self.repo, {
+            "diff": self.diff_binding(context),
+            "reviewed_files": ["src/app.py"],
+            "findings": [],
+        }, static_data=static_res, diff_context=context)
+        self.assertEqual(unaddressed["verdict"], "comment")
+        self.assertEqual(len(unaddressed["unaddressed_static_in_diff"]), 1)
+        self.assertIn("未处理的变更内静态高危告警", render_report.render_markdown(unaddressed))
+
+        addressed = verify_findings.verify_payload(self.repo, {
+            "diff": self.diff_binding(context),
+            "reviewed_files": ["src/app.py"],
+            "findings": [self.candidate(
+                [self.evidence("src/app.py", 3, "    return os.system(x)")],
+                rule_id="SEC-CMD-01",
+            )],
+        }, static_data=static_res, diff_context=context)
+        self.assertEqual(addressed["verdict"], "request_changes")
+        self.assertNotIn("unaddressed_static_in_diff", addressed)

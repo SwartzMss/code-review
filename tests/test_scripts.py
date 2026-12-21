@@ -73,6 +73,25 @@ class TestRepoMap(unittest.TestCase):
             self.assertEqual([u["name"] for u in scoped["review_units"]], ["src/auth"])
             self.assertIn("src/orders/api.py", scoped["review_units"][0]["context_files"])
 
+    def test_cpp_symbols_and_cross_dir_includes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "src").mkdir()
+            (root / "include" / "codec.hpp").write_text(
+                "class FrameCodec {\npublic:\n    int decode();\n};\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "main.cpp").write_text(
+                '#include "codec.hpp"\nint run_app() { return 0; }\n',
+                encoding="utf-8",
+            )
+            data = repo_map.analyze_repo(root, scopes=[], max_files=100, max_file_bytes=100_000)
+            self.assertEqual(data["stats"]["dependency_edges"], 1)
+            units = {u["name"]: u for u in data["review_units"]}
+            self.assertIn("include/codec.hpp", units["src"]["context_files"])
+            self.assertIn("src/main.cpp", units["include"]["context_files"])
+
 
 class TestSarifImport(unittest.TestCase):
     def test_import_keeps_only_locatable_results_in_scope(self) -> None:
@@ -92,6 +111,8 @@ class TestSarifImport(unittest.TestCase):
             }]}), encoding="utf-8")
             result = run_static.import_sarif(root, [report], ["vendor/main.cpp"])
             self.assertEqual([issue["file"] for issue in result["issues"]], ["vendor/main.cpp"])
+            self.assertEqual(result["issues"][0]["rule_id"], "check")
+            self.assertEqual(result["issues"][0]["end_line"], 5)
             self.assertEqual(result["tools"], [{
                 "tool": "clang-tidy", "status": "imported", "artifact": "native.sarif",
                 "issue_count": 1, "unmapped_count": 1,
@@ -100,6 +121,38 @@ class TestSarifImport(unittest.TestCase):
             self.assertIn("从产物导入", render_report.render_markdown(verified))
             run, = json.loads(render_report.render_sarif(verified))["runs"]
             self.assertEqual(run["properties"]["staticAnalysis"]["total_issues"], 1)
+
+    def test_import_sarif_supports_strip_prefix_and_srcroot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = root / "ci.sarif"
+            report.write_text(json.dumps({"version": "2.1.0", "runs": [{
+                "tool": {"driver": {"name": "semgrep"}},
+                "results": [
+                    {
+                        "ruleId": "r1",
+                        "level": "error",
+                        "message": {"text": "bad"},
+                        "locations": [{"physicalLocation": {
+                            "artifactLocation": {"uri": "file:///builds/team/repo/src/a.py"},
+                            "region": {"startLine": 10, "endLine": 12},
+                        }}],
+                    },
+                    {
+                        "ruleId": "r2",
+                        "level": "note",
+                        "message": {"text": "info"},
+                        "locations": [{"physicalLocation": {
+                            "artifactLocation": {"uri": "src/b.py", "uriBaseId": "SRCROOT"},
+                            "region": {"startLine": 4},
+                        }}],
+                    },
+                ],
+            }]}), encoding="utf-8")
+            result = run_static.import_sarif(root, [report], [], strip_prefixes=["/builds/team/repo"])
+            self.assertEqual([i["file"] for i in result["issues"]], ["src/a.py", "src/b.py"])
+            self.assertEqual([i["severity"] for i in result["issues"]], ["high", "low"])
+            self.assertEqual(result["issues"][0]["end_line"], 12)
 
 
 class TestVerifyFindings(unittest.TestCase):
@@ -212,6 +265,7 @@ class TestRenderReport(unittest.TestCase):
                     "description": "Root cause",
                     "trigger_path": "Trigger path",
                     "suggestion": "Fix it",
+                    "patch_hint": "```python\nx = 2\n```",
                     "evidence": [
                         {"file": "src/a.py", "start_line": 1, "end_line": 2, "symbol": "fn", "snippet": "x = 1"},
                         {"file": "src/b.py", "start_line": 5, "end_line": 6, "symbol": None, "snippet": "fn()"},
@@ -224,13 +278,19 @@ class TestRenderReport(unittest.TestCase):
         self.assertIn("[HIGH] Sample issue", md)
         self.assertIn("src/a.py:1-2", md)
         self.assertIn("src/b.py:5-6", md)
+        self.assertIn("````text", md)
 
         sarif = json.loads(render_report.render_sarif(sample))
         self.assertEqual(sarif["version"], "2.1.0")
+        self.assertEqual(sarif["runs"][0]["tool"]["driver"]["version"], "0.6.0")
         res = sarif["runs"][0]["results"][0]
         self.assertEqual(res["level"], "error")
         self.assertEqual(res["ruleId"], "SEC-01")
         self.assertEqual(len(res["relatedLocations"]), 1)
+
+        gl = json.loads(render_report.render_gitlab_comments(sample))
+        self.assertEqual(gl["discussions"][0]["file"], "src/a.py")
+        self.assertEqual(gl["discussions"][0]["line"], 1)
 
 
 class TestRunStaticParsers(unittest.TestCase):
@@ -250,6 +310,18 @@ class TestRunStaticParsers(unittest.TestCase):
         go_issues = run_static.parse_go_vet(repo, "pkg/svc.go:19:2: printf format mismatch")
         self.assertEqual(go_issues[0]["file"], "pkg/svc.go")
         self.assertEqual(go_issues[0]["line"], 19)
+
+        mypy_issues = run_static.parse_mypy(repo, "src/app.py:8:4: error: Incompatible types [assignment]")
+        self.assertEqual(mypy_issues[0]["rule_id"], "assignment")
+        self.assertEqual(mypy_issues[0]["severity"], "high")
+
+        bandit_issues = run_static.parse_bandit(repo, json.dumps({"results": [
+            {"filename": "src/cmd.py", "line_range": [4, 5], "issue_severity": "HIGH", "test_id": "B602", "issue_text": "shell=True"},
+        ]}))
+        self.assertEqual((bandit_issues[0]["rule_id"], bandit_issues[0]["end_line"]), ("B602", 5))
+
+        cppcheck_issues = run_static.parse_cppcheck(repo, "src/mem.c:12:1: error: memleak: Memory leak: buf")
+        self.assertEqual((cppcheck_issues[0]["tool"], cppcheck_issues[0]["rule_id"], cppcheck_issues[0]["severity"]), ("cppcheck", "memleak", "high"))
 
     def test_empty_repo_skips_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

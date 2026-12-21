@@ -195,7 +195,17 @@ SYMBOL_PATTERNS: dict[str, list[re.Pattern[str]]] = {
         re.compile(r"^\s*(?:data\s+|sealed\s+|open\s+|abstract\s+)?(?:class|interface|object)\s+([A-Za-z_]\w*)", re.MULTILINE),
         re.compile(r"^\s*(?:suspend\s+)?fun\s+([A-Za-z_]\w*)", re.MULTILINE),
     ],
+    "c": [
+        re.compile(r"^\s*(?:typedef\s+)?struct\s+([A-Za-z_]\w*)\b", re.MULTILINE),
+        re.compile(r"^\s*(?:static\s+|inline\s+|extern\s+)*[A-Za-z_][\w\s\*]+?\b([A-Za-z_]\w*)\s*\([^;{}]*\)\s*\{", re.MULTILINE),
+    ],
+    "cpp": [
+        re.compile(r"^\s*(?:class|struct|enum(?:\s+class)?|namespace)\s+([A-Za-z_]\w*)", re.MULTILINE),
+        re.compile(r"^\s*(?:template\s*<[^>]*>\s*)?(?:static\s+|inline\s+|virtual\s+|constexpr\s+)*[A-Za-z_:][\w:\s\*&<>]+?\b([A-Za-z_~]\w*)\s*\([^;{}]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?\{", re.MULTILINE),
+    ],
 }
+
+CONTROL_KEYWORDS = {"if", "for", "while", "switch", "catch", "sizeof", "alignof"}
 
 RULE_FILE_MAP = {
     "logic": "references/rules-logic.md",
@@ -309,6 +319,8 @@ def parse_generic(lang: str, text: str) -> tuple[list[str], list[str]]:
     for pat in SYMBOL_PATTERNS.get(lang, []):
         for m in pat.finditer(text):
             name = m.group(1)
+            if name in CONTROL_KEYWORDS:
+                continue
             if name not in symbols:
                 symbols.append(name)
             if len(symbols) >= 40:
@@ -365,6 +377,26 @@ def resolve_js_import(importer: str, raw: str, all_files: set[str]) -> str | Non
     for cand in candidates:
         if cand in all_files and cand != importer:
             return cand
+    return None
+
+
+def resolve_native_include(
+    importer: str, include: str, all_files: set[str], header_by_name: dict[str, list[str]]
+) -> str | None:
+    rel_dir = posixpath.dirname(importer)
+    candidates = [
+        posixpath.normpath(posixpath.join(rel_dir, include)),
+        posixpath.normpath(include),
+        posixpath.normpath(posixpath.join("include", include)),
+        posixpath.normpath(posixpath.join("inc", include)),
+        posixpath.normpath(posixpath.join("src", include)),
+    ]
+    for cand in candidates:
+        if cand in all_files and cand != importer:
+            return cand
+    matches = [p for p in header_by_name.get(posixpath.basename(include), []) if p != importer]
+    if len(matches) == 1:
+        return matches[0]
     return None
 
 
@@ -457,6 +489,10 @@ def analyze_repo(repo: Path, scopes: list[str], max_files: int, max_file_bytes: 
     all_files = listed[:max_files]
     all_file_set = set(all_files)
     py_index = build_python_module_index(all_files)
+    header_by_name: dict[str, list[str]] = defaultdict(list)
+    for rel in all_files:
+        if Path(rel).suffix.lower() in {".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".tpp"}:
+            header_by_name[posixpath.basename(rel)].append(rel)
     churn = get_git_churn(repo)
 
     file_infos: dict[str, dict[str, Any]] = {}
@@ -511,9 +547,9 @@ def analyze_repo(repo: Path, scopes: list[str], max_files: int, max_file_bytes: 
                     }
                 elif lang in {"c", "cpp"}:
                     for include in raw_imports:
-                        local = posixpath.normpath(posixpath.join(posixpath.dirname(rel), include))
-                        if local in all_file_set:
-                            deps.add(local)
+                        resolved = resolve_native_include(rel, include, all_file_set, header_by_name)
+                        if resolved is not None:
+                            deps.add(resolved)
             info["symbols"] = symbols
             info["imports"] = sorted(deps)
 
