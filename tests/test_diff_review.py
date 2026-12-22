@@ -516,6 +516,12 @@ class TestDiffReview(unittest.TestCase):
         self.assertEqual(verified["diff"]["coverage"]["status"], "complete")
         self.assertEqual(verified["verdict"], "approve")
 
+        self.write("docs.md", "Security guide mentioning jwt and password handling.\n")
+        doc_head = self.commit("add docs only")
+        doc_ctx = diff_context.build_context(self.repo, head, doc_head, exact_base=True)
+        self.assertEqual(doc_ctx["files"][0]["risk_signals"], [])
+        self.assertFalse(doc_ctx["triage"]["adversarial_recommended"])
+
     def test_project_context_transitive_includes_and_external_compile_commands(self) -> None:
         (self.repo / "src").mkdir()
         self.write("src/base.h", "int api(int x);\n")
@@ -594,3 +600,135 @@ class TestDiffReview(unittest.TestCase):
         }, static_data=static_res, diff_context=context)
         self.assertEqual(addressed["verdict"], "request_changes")
         self.assertNotIn("unaddressed_static_in_diff", addressed)
+
+    def test_review_cli_prepare_and_finalize_diff_pipeline(self) -> None:
+        (self.repo / "src").mkdir()
+        self.write("AGENTS.md", "Keep public C API binary compatible.\n")
+        self.write("src/.clang-tidy", "Checks: '*'\n")
+        self.write("src/base.h", "int decode(int x);\n")
+        self.write("src/mid.h", '#include "base.h"\n')
+        self.write("src/impl.cpp", '#include "mid.h"\nint run() { return decode(1); }\n')
+        base = self.commit("base")
+
+        self.write("src/base.h", "int decode(int x, int flags);\n")
+        head = self.commit("break decode signature")
+
+        # Mutate working tree after commit to confirm prepare/finalize stay pinned to base/head.
+        self.write("AGENTS.md", "Dirty working tree rules.\n")
+        self.write("NEW_UNCOMMITTED.md", "Should not be discovered.\n")
+
+        ext_db = self.repo / ".ci/compile_commands.json"
+        ext_db.parent.mkdir(parents=True)
+        ext_db.write_text(json.dumps([
+            {"file": "src/impl.cpp", "arguments": ["qcc", "-Vgcc_ntoaarch64le", "-D__QNXNTO__", "src/impl.cpp"]},
+        ]), encoding="utf-8")
+
+        sarif = self.repo / ".ci/clang.sarif"
+        sarif.write_text(json.dumps({
+            "version": "2.1.0",
+            "runs": [{
+                "tool": {"driver": {"name": "clang-tidy"}},
+                "results": [{
+                    "ruleId": "misc-unused",
+                    "level": "error",
+                    "message": {"text": "Signature mismatch"},
+                    "locations": [{"physicalLocation": {
+                        "artifactLocation": {"uri": "file:///ci/work/src/base.h"},
+                        "region": {"startLine": 1, "endLine": 1},
+                    }}],
+                }],
+            }],
+        }), encoding="utf-8")
+
+        prep = subprocess.run(
+            [
+                sys.executable, str(SCRIPTS / "review_cli.py"), "prepare",
+                "--repo", str(self.repo),
+                "--base", base, "--head", head, "--exact-base",
+                "--compile-commands", str(ext_db),
+                "--sarif", str(sarif), "--strip-prefix", "/ci/work",
+                "--out-dir", ".review",
+            ],
+            cwd=self.repo, capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(prep.returncode, 0, prep.stderr)
+        prep_summary = json.loads(prep.stdout)
+        self.assertEqual(prep_summary["mode"], "diff")
+        self.assertTrue(prep_summary["native_detected"])
+        self.assertTrue(prep_summary["triage"]["adversarial_recommended"])
+        self.assertEqual(prep_summary["static_high_in_diff"], 1)
+        self.assertIn("AGENTS.md", prep_summary["standards_candidates"])
+        self.assertIn("src/.clang-tidy", prep_summary["standards_candidates"])
+        self.assertTrue((self.repo / ".review/project-context.json").is_file())
+        self.assertTrue((self.repo / ".review/static.json").is_file())
+        self.assertTrue((self.repo / ".review/review-brief.md").is_file())
+
+        template = json.loads((self.repo / ".review/candidates.template.json").read_text(encoding="utf-8"))
+        template["reviewed_standards"] = [{"file": "AGENTS.md", "applied": "Keep public C API binary compatible."}]
+        template["platform_coverage"] = [{
+            "target": "QNX ARM64",
+            "source_review": "reviewed",
+            "notes": "Verified QNX caller src/impl.cpp breaks on signature change.",
+            "build": {"status": "not_verified"},
+        }]
+        template["findings"] = [self.candidate(
+            [
+                self.evidence("src/impl.cpp", 2, "int run() { return decode(1); }"),
+                self.evidence("src/base.h", 1, "int decode(int x, int flags);"),
+            ],
+            change_reason="decode now requires a second flags parameter.",
+        )]
+        cand_path = self.repo / ".review/candidates.json"
+        cand_path.write_text(json.dumps(template), encoding="utf-8")
+
+        # Re-running prepare must never overwrite an existing candidates.json.
+        self.cli("review_cli.py", "prepare", "--base", base, "--head", head, "--exact-base", "--out-dir", ".review")
+        self.assertEqual(len(json.loads(cand_path.read_text(encoding="utf-8"))["findings"]), 1)
+
+        fin = subprocess.run(
+            [sys.executable, str(SCRIPTS / "review_cli.py"), "finalize", "--repo", str(self.repo), "--dir", ".review"],
+            cwd=self.repo, capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(fin.returncode, 0, fin.stderr)
+        fin_summary = json.loads(fin.stdout)
+        self.assertEqual(fin_summary["verdict"], "request_changes")
+        self.assertEqual(fin_summary["unaddressed_static_count"], 0)
+        self.assertTrue((self.repo / ".review/verified.json").is_file())
+        self.assertTrue((self.repo / ".review/report.md").is_file())
+        self.assertTrue((self.repo / ".review/report.sarif").is_file())
+        self.assertTrue((self.repo / ".review/gitlab-comments.json").is_file())
+
+    def test_review_cli_full_mode_pipeline(self) -> None:
+        (self.repo / "pkg").mkdir()
+        self.write("AGENTS.md", "Document public helpers.\n")
+        self.write("pkg/mod.py", "def helper(x):\n    return x + 1\n")
+        self.commit("init")
+
+        prep = subprocess.run(
+            [sys.executable, str(SCRIPTS / "review_cli.py"), "prepare", "--repo", str(self.repo), "--mode", "full", "--out-dir", ".review"],
+            cwd=self.repo, capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(prep.returncode, 0, prep.stderr)
+        prep_summary = json.loads(prep.stdout)
+        self.assertEqual(prep_summary["mode"], "full")
+        self.assertTrue((self.repo / ".review/repo-map.json").is_file())
+        self.assertTrue((self.repo / ".review/repo-map.md").is_file())
+
+        template = json.loads((self.repo / ".review/candidates.template.json").read_text(encoding="utf-8"))
+        template["reviewed_standards"] = [{"file": "AGENTS.md", "applied": "Document public helpers."}]
+        (self.repo / ".review/candidates.json").write_text(json.dumps(template), encoding="utf-8")
+
+        fin = subprocess.run(
+            [
+                sys.executable, str(SCRIPTS / "review_cli.py"), "finalize",
+                "--repo", str(self.repo), "--dir", ".review", "--formats", "markdown,sarif",
+            ],
+            cwd=self.repo, capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(fin.returncode, 0, fin.stderr)
+        fin_summary = json.loads(fin.stdout)
+        self.assertEqual(fin_summary["mode"], "full")
+        self.assertEqual(fin_summary["stats"]["verified_count"], 0)
+        self.assertTrue((self.repo / ".review/report.md").is_file())
+        self.assertTrue((self.repo / ".review/report.sarif").is_file())
+        self.assertFalse((self.repo / ".review/gitlab-comments.json").exists())

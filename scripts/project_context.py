@@ -9,22 +9,23 @@ import re
 import shlex
 import sys
 from pathlib import Path, PurePosixPath
+from typing import Any
 
-from diff_context import build_context, git
+from diff_context import build_context
+from review_core.constants import (
+    EXTRA_TARGET_FLAGS,
+    HEADER_SUFFIXES,
+    NATIVE_BUILD_NAMES,
+    NATIVE_SOURCE_SUFFIXES,
+    PLATFORM_MARKERS,
+    is_build_file,
+    is_header_path,
+)
+from review_core.git_io import git, read_json, write_json
 
-HEADERS = {".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".tpp"}
-NATIVE_SOURCES = {".c", ".cc", ".cpp", ".cxx", ".C"}
-BUILD_NAMES = {
-    "Android.bp", "Android.mk", "Application.mk", "CMakeLists.txt", "Makefile",
-    "common.mk", "qconfig.mk", "meson.build", "BUILD.gn", "BUILD.bazel",
-    "Kconfig", "compile_commands.json",
-}
-PLATFORM_MARKERS = {
-    "qnx": re.compile(r"__QNXNTO__|sys/neutrino\.h|\bqcc\b|CMAKE_SYSTEM_NAME\s+QNX"),
-    "android": re.compile(r"__ANDROID__|\bandroid-ndk\b|\bjni\.h\b|\blibbinder(?:_ndk)?\b|android\.hardware\."),
-    "tbox": re.compile(r"\b(vsomeip|someip|can_frame|CANFD|autosar)\b|\.(?:dbc|arxml|fidl)\b", re.IGNORECASE),
-}
-EXTRA_TARGET_FLAGS = ("-fno-exceptions", "-fno-rtti", "-funsigned-char", "-fsigned-char", "-fno-strict-aliasing", "-m32", "-m64", "-pthread")
+HEADERS = HEADER_SUFFIXES
+NATIVE_SOURCES = NATIVE_SOURCE_SUFFIXES
+BUILD_NAMES = NATIVE_BUILD_NAMES
 
 
 def include_candidates(repo: Path, commit: str, header: str) -> list[str]:
@@ -58,7 +59,7 @@ def collect_transitive_includes(
         if max_depth <= 1:
             continue
         seen_headers = {header}
-        frontier = [path for path in direct if PurePosixPath(path).suffix.lower() in HEADERS]
+        frontier = [path for path in direct if is_header_path(path)]
         indirect: set[str] = set()
         depth = 1
         while frontier and depth < max_depth:
@@ -74,7 +75,7 @@ def collect_transitive_includes(
                     if caller not in direct:
                         indirect.add(caller)
                     relevant.add(caller)
-                    if PurePosixPath(caller).suffix.lower() in HEADERS and caller not in seen_headers:
+                    if is_header_path(caller) and caller not in seen_headers:
                         next_frontier.append(caller)
             frontier = next_frontier
             depth += 1
@@ -134,7 +135,7 @@ def side_context(
     include_depth: int = 3,
     external_compile_commands: list[Path] | None = None,
 ) -> dict:
-    headers = sorted(path for path in paths if PurePosixPath(path).suffix.lower() in HEADERS)
+    headers = sorted(path for path in paths if is_header_path(path))
     includes, transitive, inc_relevant, inc_truncated = collect_transitive_includes(
         repo, commit, headers, limit, include_depth,
     )
@@ -142,20 +143,16 @@ def side_context(
     tree = [
         p for p in git(repo, "ls-tree", "-r", "--name-only", "-z", commit).decode("utf-8", errors="replace").split("\0") if p
     ]
-    # If build files changed without direct source/header edits, pull sibling native sources under their directories.
-    changed_build_dirs = {
-        PurePosixPath(path).parent for path in paths
-        if PurePosixPath(path).name in BUILD_NAMES or path.endswith(".cmake")
-    }
+    changed_build_dirs = {PurePosixPath(path).parent for path in paths if is_build_file(path)}
     if changed_build_dirs:
         sibling_sources = [
             p for p in tree
-            if PurePosixPath(p).suffix in NATIVE_SOURCES
+            if PurePosixPath(p).suffix in NATIVE_SOURCE_SUFFIXES
             and any(PurePosixPath(p).is_relative_to(bdir) for bdir in changed_build_dirs)
         ]
         relevant.update(sibling_sources[:limit])
 
-    configs = [p for p in tree if PurePosixPath(p).name in BUILD_NAMES or p.endswith(".cmake")]
+    configs = [p for p in tree if is_build_file(p)]
     parents = {parent for path in relevant for parent in PurePosixPath(path).parents}
     configs.sort(key=lambda path: (path not in paths, PurePosixPath(path).parent not in parents, path))
     platforms: dict[str, list[str]] = {}
@@ -202,7 +199,7 @@ def side_context(
         except (OSError, ValueError):
             limitations.append(f"unreadable_compilation_database: {label}")
 
-    result = {
+    result: dict[str, Any] = {
         "build_files": configs[:limit],
         "platform_hints": platforms,
         "include_candidates": includes,
@@ -214,7 +211,32 @@ def side_context(
     return result
 
 
-def main() -> int:
+def collect_project_context(
+    repo: Path,
+    diff: dict[str, Any],
+    *,
+    limit: int = 30,
+    include_depth: int = 3,
+    external_compile_commands: list[Path] | None = None,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {key: diff[key] for key in ("base", "head", "diff_id")}
+    for side, commit_key in (("old", "base"), ("new", "head")):
+        mode_key = "old_mode" if side == "old" else "new_mode"
+        paths = {
+            item[f"{side}_path"]
+            for item in diff["files"]
+            if item[f"{side}_path"] and item[mode_key].startswith("100")
+        }
+        ext_dbs = external_compile_commands if side == "new" else None
+        result[side] = side_context(
+            repo, diff[commit_key], paths, limit,
+            include_depth=include_depth,
+            external_compile_commands=ext_dbs,
+        )
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default=".")
     parser.add_argument("--diff-context", type=Path, required=True)
@@ -223,32 +245,23 @@ def main() -> int:
     parser.add_argument("--compile-commands", action="append", type=Path, default=[],
                         help="Optional external compile_commands.json artifact for the MR head side")
     parser.add_argument("--out", type=Path)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.limit < 1 or args.include_depth < 1:
         parser.error("--limit and --include-depth must be positive")
     repo = Path(args.repo)
     try:
-        supplied = json.loads(args.diff_context.read_text(encoding="utf-8-sig"))
+        supplied = read_json(args.diff_context)
         diff = build_context(repo, supplied["base"], supplied["head"], exact_base=True)
         if supplied["diff_id"] != diff["diff_id"]:
             raise ValueError("diff context does not match the pinned commits")
-        result = {key: diff[key] for key in ("base", "head", "diff_id")}
-        for side, commit_key in (("old", "base"), ("new", "head")):
-            mode_key = "old_mode" if side == "old" else "new_mode"
-            paths = {item[f"{side}_path"] for item in diff["files"]
-                     if item[f"{side}_path"] and item[mode_key].startswith("100")}
-            ext_dbs = args.compile_commands if side == "new" else None
-            result[side] = side_context(
-                repo, diff[commit_key], paths, args.limit,
-                include_depth=args.include_depth,
-                external_compile_commands=ext_dbs,
-            )
-        output = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+        result = collect_project_context(
+            repo, diff, limit=args.limit, include_depth=args.include_depth,
+            external_compile_commands=args.compile_commands,
+        )
         if args.out:
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            args.out.write_text(output, encoding="utf-8")
+            write_json(args.out, result)
         else:
-            sys.stdout.write(output)
+            sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

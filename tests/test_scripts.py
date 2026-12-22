@@ -9,10 +9,13 @@ from pathlib import Path
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
+import diff_context  # noqa: E402
+import project_context  # noqa: E402
 import render_report  # noqa: E402
 import repo_map  # noqa: E402
 import run_static  # noqa: E402
 import verify_findings  # noqa: E402
+from review_core.constants import NATIVE_BUILD_NAMES, SKILL_VERSION  # noqa: E402
 
 
 class TestRepoMap(unittest.TestCase):
@@ -282,7 +285,7 @@ class TestRenderReport(unittest.TestCase):
 
         sarif = json.loads(render_report.render_sarif(sample))
         self.assertEqual(sarif["version"], "2.1.0")
-        self.assertEqual(sarif["runs"][0]["tool"]["driver"]["version"], "0.6.0")
+        self.assertEqual(sarif["runs"][0]["tool"]["driver"]["version"], SKILL_VERSION)
         res = sarif["runs"][0]["results"][0]
         self.assertEqual(res["level"], "error")
         self.assertEqual(res["ruleId"], "SEC-01")
@@ -328,6 +331,17 @@ class TestRunStaticParsers(unittest.TestCase):
             res = run_static.run_analyzers(Path(tmp).resolve(), files=[], timeout=5)
             self.assertEqual(res["total_issues"], 0)
             self.assertTrue(all(t["status"] == "skipped" for t in res["tools"]))
+
+
+class TestReviewCoreSSOT(unittest.TestCase):
+    def test_constants_and_skill_version_match_single_source_of_truth(self) -> None:
+        self.assertIs(diff_context.NATIVE_BUILD_NAMES, NATIVE_BUILD_NAMES)
+        self.assertIs(project_context.BUILD_NAMES, NATIVE_BUILD_NAMES)
+        self.assertIs(verify_findings.NATIVE_BUILD_FILES, NATIVE_BUILD_NAMES)
+        self.assertEqual(render_report.SKILL_VERSION, SKILL_VERSION)
+
+        skill_md = (SCRIPTS_DIR.parent / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn(f'version: "{SKILL_VERSION}"', skill_md)
 
 
 if __name__ == "__main__":

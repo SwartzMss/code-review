@@ -6,12 +6,29 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import re
-import subprocess
-import sys
 from pathlib import Path, PurePosixPath
 from typing import Any
+
+from review_core.constants import (
+    CONCURRENCY_PATTERNS,
+    ERROR_HANDLING_PATTERNS,
+    HEADER_SUFFIXES,
+    MAX_PATCH_BYTES,
+    NATIVE_BUILD_NAMES,
+    NATIVE_INTERFACE_SUFFIXES,
+    NATIVE_SUFFIXES,
+    PATH_CONCURRENCY_RE,
+    PATH_SECURITY_RE,
+    PATH_TBOX_RE,
+    PREPROCESSOR_RE,
+    SECURITY_PATTERNS,
+    TBOX_PATTERNS,
+    is_build_file,
+    is_native_path,
+    is_test_path,
+)
+from review_core.git_io import git, resolve_commit, write_json
 
 HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 PATCH_HEADER = re.compile(rb"(?m)^diff --git ")
@@ -19,43 +36,9 @@ DIFF_OPTIONS = (
     "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative",
     "--ignore-submodules=none", "--find-renames=50%",
 )
-MAX_PATCH_BYTES = 128 * 1024
 
-NATIVE_SUFFIXES = {
-    ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp",
-    ".tpp", ".s", ".S", ".C", ".H", ".aidl", ".hal", ".ld", ".cmake",
-}
-HEADER_SUFFIXES = {".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".tpp", ".aidl", ".hal"}
-NATIVE_BUILD_NAMES = {
-    "Android.bp", "Android.mk", "Application.mk", "CMakeLists.txt",
-    "common.mk", "qconfig.mk", "Makefile", "meson.build", "BUILD.gn",
-    "BUILD.bazel", "Kconfig", "compile_commands.json",
-}
-
-PATH_SECURITY_RE = re.compile(r"(?:^|[/_.-])(auth|perm|permission|rbac|login|token|secret|crypt|security|oauth|jwt|acl)(?:[/_.-]|$)", re.IGNORECASE)
-PATH_CONCURRENCY_RE = re.compile(r"(?:^|[/_.-])(queue|worker|lock|sync|ipc|binder|msg|thread|async|store|db)(?:[/_.-]|$)", re.IGNORECASE)
-PATH_TBOX_RE = re.compile(r"(?:^|[/_.-])(tbox|ota|can|someip|vsomeip|mqtt|power|sleep|wakeup|watchdog)(?:[/_.-]|$)", re.IGNORECASE)
-
-SIGNAL_PATTERNS: dict[str, list[re.Pattern[str]]] = {
-    "security": [
-        re.compile(r"\b(subprocess|os\.system|execSync|child_process|eval|pickle\.loads|yaml\.load|render_template_string)\b"),
-        re.compile(r"\b(dangerouslySetInnerHTML|innerHTML|v-html|verify\s*=\s*False|rejectUnauthorized\s*:\s*false)\b"),
-        re.compile(r"\b(jwt|oauth|auth|permission|tenant_id|owner_id|rbac|acl|csrf|cors|password|secret|token|api_?key)\b", re.IGNORECASE),
-        re.compile(r"\b(SELECT|INSERT|UPDATE|DELETE)\b.*\b(FROM|INTO|SET|WHERE)\b", re.IGNORECASE),
-    ],
-    "concurrency": [
-        re.compile(r"\b(async\s+def|async\s+function|threading\.|multiprocessing\.|asyncio\.|pthread_mutex|std::mutex|std::atomic)\b"),
-        re.compile(r"\b(Mutex|RwLock|Semaphore|MsgSend|MsgReceive|transact|FOR\s+UPDATE|transaction|idempotent)\b"),
-    ],
-    "tbox_state": [
-        re.compile(r"\b(sleep|wakeup|wake_up|power_?(?:on|off|state)|suspend|resume|ota|rollback|can_?fd|someip|vsomeip|mqtt|watchdog)\b", re.IGNORECASE),
-    ],
-    "error_handling": [
-        re.compile(r"\b(except\b|catch\s*\(|finally\b|goto\s+(?:err|fail|cleanup)|fclose|free\(|delete\b)"),
-    ],
-}
-
-PREPROCESSOR_RE = re.compile(r"^[+-]\s*#\s*(?:if|ifdef|ifndef|elif|else|endif|define|undef)\b", re.MULTILINE)
+SHARED_HEADER_SUFFIXES = HEADER_SUFFIXES | NATIVE_INTERFACE_SUFFIXES
+DOC_SUFFIXES = {".md", ".markdown", ".rst", ".txt", ".adoc"}
 
 RULE_MAP = {
     "security": "references/rules-security.md",
@@ -65,21 +48,6 @@ RULE_MAP = {
     "shared_header": "references/embedded-c-cpp.md",
     "tbox_state": "references/domain-tbox.md",
 }
-
-
-def git(repo: Path, *args: str) -> bytes:
-    result = subprocess.run(
-        ["git", "--no-replace-objects", "-C", str(repo), *args],
-        capture_output=True,
-        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
-    )
-    if result.returncode:
-        raise ValueError(result.stderr.decode("utf-8", errors="replace").strip())
-    return result.stdout
-
-
-def resolve_commit(repo: Path, ref: str) -> str:
-    return git(repo, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode("ascii").strip()
 
 
 def changed_ranges(patch: bytes) -> tuple[list[list[int]], list[list[int]]]:
@@ -116,49 +84,40 @@ def changed_ranges(patch: bytes) -> tuple[list[list[int]], list[list[int]]]:
     return old_ranges, new_ranges
 
 
-def is_test_path(rel_posix: str) -> bool:
-    parts = [p.lower() for p in rel_posix.split("/")]
-    name = parts[-1]
-    return (
-        any(p in {"test", "tests", "__tests__", "spec", "specs"} for p in parts[:-1])
-        or name.startswith("test_")
-        or any(
-            name.endswith(sfx)
-            for sfx in ("_test.py", "_test.go", "_test.cpp", "_test.c", ".test.ts", ".test.tsx", ".test.js", ".spec.ts", ".spec.js")
-        )
-    )
-
-
 def analyze_file_risk(item: dict[str, Any], patch_text: str) -> dict[str, Any]:
     path = item["new_path"] or item["old_path"] or ""
     posix = PurePosixPath(path)
     test_file = is_test_path(path)
     signals: list[str] = []
 
-    if item["status"] in {"D", "R", "T"} or item["old_mode"] != item["new_mode"]:
+    if item["status"] in {"D", "R", "T"} or (
+        item["old_path"] and item["new_path"] and item["old_mode"] != item["new_mode"]
+    ):
         signals.append("deletion_or_rename")
 
-    is_native = posix.suffix in NATIVE_SUFFIXES or posix.name in NATIVE_BUILD_NAMES
-    if is_native:
+    native = is_native_path(path)
+    if native:
         signals.append("native_platform")
-    if posix.suffix in HEADER_SUFFIXES or posix.name in NATIVE_BUILD_NAMES or (is_native and PREPROCESSOR_RE.search(patch_text)):
+    if posix.suffix in SHARED_HEADER_SUFFIXES or is_build_file(path) or (native and PREPROCESSOR_RE.search(patch_text)):
         signals.append("shared_header")
 
-    changed_lines = "\n".join(
-        line[1:]
-        for line in patch_text.splitlines()
-        if (line.startswith("+") and not line.startswith("+++ "))
-        or (line.startswith("-") and not line.startswith("--- "))
-    )
+    is_doc = posix.suffix.lower() in DOC_SUFFIXES
+    if not is_doc:
+        changed_lines = "\n".join(
+            line[1:]
+            for line in patch_text.splitlines()
+            if (line.startswith("+") and not line.startswith("+++ "))
+            or (line.startswith("-") and not line.startswith("--- "))
+        )
 
-    if PATH_SECURITY_RE.search(path) or any(p.search(changed_lines) for p in SIGNAL_PATTERNS["security"]):
-        signals.append("security")
-    if PATH_CONCURRENCY_RE.search(path) or any(p.search(changed_lines) for p in SIGNAL_PATTERNS["concurrency"]):
-        signals.append("concurrency")
-    if PATH_TBOX_RE.search(path) or any(p.search(changed_lines) for p in SIGNAL_PATTERNS["tbox_state"]):
-        signals.append("tbox_state")
-    if any(p.search(changed_lines) for p in SIGNAL_PATTERNS["error_handling"]):
-        signals.append("error_handling")
+        if PATH_SECURITY_RE.search(path) or any(p.search(changed_lines) for p in SECURITY_PATTERNS):
+            signals.append("security")
+        if PATH_CONCURRENCY_RE.search(path) or any(p.search(changed_lines) for p in CONCURRENCY_PATTERNS):
+            signals.append("concurrency")
+        if PATH_TBOX_RE.search(path) or any(p.search(changed_lines) for p in TBOX_PATTERNS):
+            signals.append("tbox_state")
+        if any(p.search(changed_lines) for p in ERROR_HANDLING_PATTERNS):
+            signals.append("error_handling")
 
     weights = {
         "security": 3.5,
@@ -310,7 +269,6 @@ def build_context(repo: Path, base: str, head: str = "HEAD", *, exact_base: bool
     core_files = []
     index = 0
     for item in files:
-        # Git emits separate deletion and addition patches for a type change.
         next_index = index + (2 if item["status"] == "T" else 1)
         file_patch = patch[offsets[index]:offsets[next_index]]
         index = next_index
@@ -341,7 +299,6 @@ def build_context(repo: Path, base: str, head: str = "HEAD", *, exact_base: bool
         "additions": sum(item["additions"] for item in core_files),
         "deletions": sum(item["deletions"] for item in core_files),
     }
-    # The target ref can move independently of the actual comparison.
     canonical = json.dumps(comparison, sort_keys=True, separators=(",", ":"))
     return {
         "base": base_commit,
@@ -377,15 +334,27 @@ def main(argv: list[str] | None = None) -> int:
             context = build_context(Path(args.repo), args.base, args.head, exact_base=args.exact_base)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
-    rendered = json.dumps(context, ensure_ascii=False, indent=2) + "\n"
     if args.out:
-        output = Path(args.out)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(rendered, encoding="utf-8")
+        write_json(Path(args.out), context)
     else:
-        print(rendered, end="")
+        print(json.dumps(context, ensure_ascii=False, indent=2))
     return 0
 
+
+__all__ = [
+    "MAX_PATCH_BYTES",
+    "NATIVE_BUILD_NAMES",
+    "NATIVE_SUFFIXES",
+    "analyze_file_risk",
+    "build_context",
+    "changed_ranges",
+    "extract_file_patch",
+    "git",
+    "is_test_path",
+    "main",
+    "resolve_commit",
+    "summarize_triage",
+]
 
 if __name__ == "__main__":
     raise SystemExit(main())

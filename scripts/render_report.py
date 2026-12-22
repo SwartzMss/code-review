@@ -15,7 +15,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-SKILL_VERSION = "0.6.0"
+from review_core.constants import SKILL_VERSION
+from review_core.git_io import read_json
 
 SARIF_LEVEL = {
     "critical": "error",
@@ -461,7 +462,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", help="Write output to file instead of stdout")
     args = parser.parse_args(argv)
 
-    data = json.loads(Path(args.input).read_text(encoding="utf-8-sig"))
+    data = read_json(Path(args.input))
     if args.format == "markdown":
         rendered = render_markdown(data)
     elif args.format == "sarif":

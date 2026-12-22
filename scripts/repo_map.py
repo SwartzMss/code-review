@@ -19,144 +19,23 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-IGNORE_DIRS = {
-    ".git",
-    ".hg",
-    ".svn",
-    ".review",
-    ".venv",
-    "venv",
-    "env",
-    "node_modules",
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    ".tox",
-    "dist",
-    "build",
-    "out",
-    "target",
-    ".next",
-    ".nuxt",
-    "coverage",
-}
-
-IGNORE_FILE_PATTERNS = (
-    "*.lock",
-    "package-lock.json",
-    "yarn.lock",
-    "pnpm-lock.yaml",
-    "Cargo.lock",
-    "poetry.lock",
-    "go.sum",
-    "*.min.js",
-    "*.min.css",
-    "*.map",
-    "*.snap",
-    "*.pb.go",
-    "*_pb2.py",
-    "*.generated.*",
-    "*.png",
-    "*.jpg",
-    "*.jpeg",
-    "*.gif",
-    "*.webp",
-    "*.ico",
-    "*.svg",
-    "*.pdf",
-    "*.zip",
-    "*.tar",
-    "*.gz",
-    "*.woff",
-    "*.woff2",
-    "*.ttf",
-    "*.exe",
-    "*.dll",
-    "*.so",
-    "*.dylib",
-    "*.pyc",
+from review_core.constants import (
+    CODE_LANGS,
+    CONCURRENCY_PATTERNS,
+    ENTRYPOINT_PATTERNS,
+    HEADER_SUFFIXES,
+    IGNORE_DIRS,
+    IGNORE_FILE_PATTERNS,
+    LANG_BY_EXT,
+    PERF_PATTERNS,
+    SECURITY_PATTERNS,
 )
 
-LANG_BY_EXT = {
-    ".py": "python",
-    ".pyi": "python",
-    ".js": "javascript",
-    ".mjs": "javascript",
-    ".cjs": "javascript",
-    ".jsx": "javascript",
-    ".ts": "typescript",
-    ".mts": "typescript",
-    ".cts": "typescript",
-    ".tsx": "typescript",
-    ".go": "go",
-    ".rs": "rust",
-    ".java": "java",
-    ".kt": "kotlin",
-    ".kts": "kotlin",
-    ".c": "c",
-    ".h": "c",
-    ".cc": "cpp",
-    ".cpp": "cpp",
-    ".cxx": "cpp",
-    ".hpp": "cpp",
-    ".hh": "cpp",
-    ".hxx": "cpp",
-    ".inl": "cpp",
-    ".ipp": "cpp",
-    ".tpp": "cpp",
-    ".cs": "csharp",
-    ".rb": "ruby",
-    ".php": "php",
-    ".sql": "sql",
-    ".sh": "shell",
-    ".bash": "shell",
-    ".yaml": "yaml",
-    ".yml": "yaml",
-    ".toml": "toml",
-}
-
-CODE_LANGS = {
-    "python",
-    "javascript",
-    "typescript",
-    "go",
-    "rust",
-    "java",
-    "kotlin",
-    "c",
-    "cpp",
-    "csharp",
-    "ruby",
-    "php",
-    "sql",
-    "shell",
-}
-
 RISK_PATTERNS: dict[str, list[re.Pattern[str]]] = {
-    "security": [
-        re.compile(r"\b(subprocess|os\.system|execSync|child_process|eval|pickle\.loads|yaml\.load)\b"),
-        re.compile(r"\b(jwt|oauth|auth|permission|tenant|rbac|acl|csrf|cors|password|secret|token|apikey|api_key)\b", re.IGNORECASE),
-        re.compile(r"\b(SELECT|INSERT|UPDATE|DELETE)\b.*\b(FROM|INTO|SET|WHERE)\b", re.IGNORECASE),
-        re.compile(r"\b(dangerouslySetInnerHTML|innerHTML|v-html|render_template_string|verify\s*=\s*False)\b"),
-    ],
-    "concurrency": [
-        re.compile(r"\b(async\s+def|async\s+function|threading\.|multiprocessing\.|asyncio\.|sync\.Mutex|go\s+\w+\(|tokio::|Mutex|RwLock|Semaphore)\b"),
-        re.compile(r"\b(transaction|atomic|FOR\s+UPDATE|idempotent|queue|consumer|worker|celery|kafka|redis)\b", re.IGNORECASE),
-    ],
-    "perf": [
-        re.compile(r"\b(SELECT\s+\*|findAll|fetchall|read_bytes|readFileSync|re\.compile)\b"),
-        re.compile(r"\b(cache|lru_cache|batch|pagination|cursor|bulk_create|executemany)\b", re.IGNORECASE),
-    ],
-    "entrypoint": [
-        re.compile(r"@(app|router|bp|blueprint)\.(route|get|post|put|patch|delete|websocket)\b"),
-        re.compile(r"\b(app|router)\.(get|post|put|patch|delete|use)\s*\("),
-        re.compile(r"\b(http\.HandleFunc|http\.Handle|mux\.Handle|gin\.Default|Echo\(|argparse\.ArgumentParser|click\.command|typer\.Typer)\b"),
-        re.compile(r"if\s+__name__\s*==\s*[\"']__main__[\"']\s*:"),
-        re.compile(r"\bfunc\s+main\s*\("),
-        re.compile(r"\bpublic\s+static\s+void\s+main\s*\("),
-        re.compile(r"\bfn\s+main\s*\("),
-    ],
+    "security": SECURITY_PATTERNS,
+    "concurrency": CONCURRENCY_PATTERNS,
+    "perf": PERF_PATTERNS,
+    "entrypoint": ENTRYPOINT_PATTERNS,
 }
 
 JS_IMPORT_RE = re.compile(
@@ -491,7 +370,7 @@ def analyze_repo(repo: Path, scopes: list[str], max_files: int, max_file_bytes: 
     py_index = build_python_module_index(all_files)
     header_by_name: dict[str, list[str]] = defaultdict(list)
     for rel in all_files:
-        if Path(rel).suffix.lower() in {".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".tpp"}:
+        if Path(rel).suffix in HEADER_SUFFIXES:
             header_by_name[posixpath.basename(rel)].append(rel)
     churn = get_git_churn(repo)
 
