@@ -1,5 +1,18 @@
 # code-review
 
+> **⚠️ 本仓库已废弃并归档（Deprecated & Archived）**
+>
+> `code-review` 已以纯 TypeScript 完整合并至统一工程工具 **[SwartzMss/engineer-cli](https://github.com/SwartzMss/engineer-cli)**，不再在本仓库继续维护（零 Python 依赖，支持 npm 自更新、使用统计与内置 Skill 管理）。
+>
+> 请迁移至新版：
+>
+> ```bash
+> npm install -g @swartzmss/engineer-cli
+> engineer-cli --yes skills install code-review
+> engineer-cli --json review prepare --repo "<LOCAL_REPO>" --base "<DIFF_BASE_SHA>" --head "<HEAD_SHA>" --exact-base --out-dir .review
+> engineer-cli --json review finalize --repo "<LOCAL_REPO>" --dir .review
+> ```
+
 `code-review` 是一个面向内网的只读代码审查 Skill，可挂载到已有的 Multica、Codex 等编码 Agent 上。默认审查 MR diff，支持离线提交比较、条件触发红蓝对抗复核和按需 `full` 全仓审查。
 
 ## 在 Multica 中使用
