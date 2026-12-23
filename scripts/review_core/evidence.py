@@ -23,11 +23,12 @@ def snippet_matches(actual_slice: str, snippet: str, *, strict_lines: bool) -> b
         snippet_lf = snippet_lf[:-1]
     snippet_lines = snippet_lf.split("\n")
 
-    if len(actual_lines) == len(snippet_lines):
-        return all(normalize_ws(a) == normalize_ws(s) for a, s in zip(actual_lines, snippet_lines))
-    if not strict_lines and len(actual_lines) == 1 and len(snippet_lines) == 1:
-        return normalize_ws(snippet_lf) in normalize_ws(actual_slice)
-    return False
+    if len(actual_lines) != len(snippet_lines):
+        return False
+    if not strict_lines and len(actual_lines) == 1:
+        norm_snippet = normalize_ws(snippet_lf)
+        return bool(norm_snippet) and norm_snippet in normalize_ws(actual_slice)
+    return all(normalize_ws(a) == normalize_ws(s) for a, s in zip(actual_lines, snippet_lines))
 
 
 def compute_fingerprint(finding: dict[str, Any]) -> str:
@@ -99,12 +100,13 @@ def verify_evidence_list(
             except ValueError:
                 return None, {"title": title, "reason": "file_not_found", "detail": f"{side}:{norm_rel}"}
         else:
-            candidate_path = repo / raw_file.replace("\\", "/")
+            repo_root = repo.resolve()
+            candidate_path = repo_root / raw_file.replace("\\", "/")
             try:
                 resolved = candidate_path.resolve()
-                if not resolved.is_relative_to(repo):
+                if not resolved.is_relative_to(repo_root):
                     return None, {"title": title, "reason": "path_outside_repo", "detail": raw_file}
-                norm_rel = resolved.relative_to(repo).as_posix()
+                norm_rel = resolved.relative_to(repo_root).as_posix()
                 file_lines = resolved.read_text(encoding="utf-8", errors="replace").splitlines()
             except (OSError, RuntimeError, ValueError):
                 return None, {"title": title, "reason": "file_not_found", "detail": raw_file}

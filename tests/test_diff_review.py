@@ -681,8 +681,14 @@ class TestDiffReview(unittest.TestCase):
         cand_path = self.repo / ".review/candidates.json"
         cand_path.write_text(json.dumps(template), encoding="utf-8")
 
-        # Re-running prepare must never overwrite an existing candidates.json.
-        self.cli("review_cli.py", "prepare", "--base", base, "--head", head, "--exact-base", "--out-dir", ".review")
+        # Re-running prepare with the same inputs must never overwrite an existing candidates.json.
+        self.cli(
+            "review_cli.py", "prepare",
+            "--base", base, "--head", head, "--exact-base",
+            "--compile-commands", str(ext_db),
+            "--sarif", str(sarif), "--strip-prefix", "/ci/work",
+            "--out-dir", ".review",
+        )
         self.assertEqual(len(json.loads(cand_path.read_text(encoding="utf-8"))["findings"]), 1)
 
         fin = subprocess.run(
@@ -693,10 +699,13 @@ class TestDiffReview(unittest.TestCase):
         fin_summary = json.loads(fin.stdout)
         self.assertEqual(fin_summary["verdict"], "request_changes")
         self.assertEqual(fin_summary["unaddressed_static_count"], 0)
-        self.assertTrue((self.repo / ".review/verified.json").is_file())
+        verified_out = json.loads((self.repo / ".review/verified.json").read_text(encoding="utf-8"))
+        self.assertEqual(verified_out["static_summary"]["total_issues"], 1)
         self.assertTrue((self.repo / ".review/report.md").is_file())
         self.assertTrue((self.repo / ".review/report.sarif").is_file())
         self.assertTrue((self.repo / ".review/gitlab-comments.json").is_file())
+        brief_text = (self.repo / ".review/review-brief.md").read_text(encoding="utf-8")
+        self.assertIn((SCRIPTS / "review_cli.py").resolve().as_posix(), brief_text)
 
     def test_review_cli_full_mode_pipeline(self) -> None:
         (self.repo / "pkg").mkdir()
@@ -732,3 +741,281 @@ class TestDiffReview(unittest.TestCase):
         self.assertTrue((self.repo / ".review/report.md").is_file())
         self.assertTrue((self.repo / ".review/report.sarif").is_file())
         self.assertFalse((self.repo / ".review/gitlab-comments.json").exists())
+
+    def test_stale_static_diff_id_rejected_and_prepare_cleans_stale_artifacts(self) -> None:
+        (self.repo / "src").mkdir()
+        self.write("src/app.py", "def f():\n    return 1\n")
+        base = self.commit("base")
+        self.write("src/app.py", "import os\ndef f(x):\n    return os.system(x)\n")
+        head1 = self.commit("first push")
+
+        sarif = self.repo / ".ci/s.sarif"
+        sarif.parent.mkdir(parents=True)
+        sarif.write_text(json.dumps({
+            "version": "2.1.0",
+            "runs": [{
+                "tool": {"driver": {"name": "semgrep"}},
+                "results": [{
+                    "ruleId": "os-system",
+                    "level": "error",
+                    "message": {"text": "Avoid os.system"},
+                    "locations": [{"physicalLocation": {
+                        "artifactLocation": {"uri": "src/app.py"},
+                        "region": {"startLine": 3, "endLine": 3},
+                    }}],
+                }],
+            }],
+        }), encoding="utf-8")
+
+        self.cli(
+            "review_cli.py", "prepare",
+            "--base", base, "--head", head1, "--exact-base",
+            "--sarif", str(sarif), "--run-static",
+            "--out-dir", ".review",
+        )
+        old_static = json.loads((self.repo / ".review/static.json").read_text(encoding="utf-8"))
+        tool_names = {t["tool"] for t in old_static["tools"]}
+        self.assertIn("semgrep", tool_names)
+        self.assertGreater(len(old_static["tools"]), 1)
+
+        # Push a second commit and verify stale static.json is rejected on diff_id mismatch.
+        self.write("src/app.py", "def f(x):\n    return x\n")
+        head2 = self.commit("fix push")
+        diff2 = diff_context.build_context(self.repo, base, head2, exact_base=True)
+        with self.assertRaisesRegex(ValueError, "diff_id"):
+            verify_findings.verify_payload(
+                self.repo,
+                {"diff": self.diff_binding(diff2), "reviewed_files": ["src/app.py"], "findings": []},
+                static_data=old_static,
+                diff_context=diff2,
+            )
+
+        # Re-running prepare without --sarif removes stale static.json; switching to full removes diff.json.
+        self.cli("review_cli.py", "prepare", "--base", base, "--head", head2, "--exact-base", "--out-dir", ".review")
+        self.assertFalse((self.repo / ".review/static.json").exists())
+        self.cli("review_cli.py", "prepare", "--mode", "full", "--out-dir", ".review")
+        self.assertFalse((self.repo / ".review/diff.json").exists())
+        self.assertTrue((self.repo / ".review/repo-map.json").is_file())
+
+    def test_gitlab_comments_handles_renames_related_callers_and_start_sha(self) -> None:
+        self.write(
+            "old_calc.py",
+            "def total(items):\n"
+            "    subtotal = sum(items)\n"
+            "    tax = subtotal * 0.1\n"
+            "    return subtotal + tax\n",
+        )
+        self.write("caller.py", "from new_calc import total\nprint(total([]))\n")
+        self.write("pure_old.py", "X = 1\n")
+        base = self.commit("base")
+
+        # Move target branch ahead of merge-base to test target/start_sha distinction.
+        self.write("target_other.txt", "target branch moved\n")
+        target = self.commit("target moved")
+
+        self.git("checkout", "--detach", base)
+        self.git("mv", "old_calc.py", "new_calc.py")
+        self.git("mv", "pure_old.py", "pure_new.py")
+        self.write(
+            "new_calc.py",
+            "def total(items, discount):\n"
+            "    subtotal = sum(items)\n"
+            "    tax = subtotal * 0.1\n"
+            "    return subtotal + tax\n",
+        )
+        head = self.commit("rename and break signature")
+
+        context = diff_context.build_context(self.repo, target, head)
+        renamed_entry = next(f for f in context["files"] if f["new_path"] == "new_calc.py")
+        self.assertEqual(renamed_entry["status"], "R")
+        renamed_direct = self.candidate(
+            [self.evidence("new_calc.py", 1, "def total(items, discount):")],
+            title="Direct issue on renamed file",
+        )
+        related_caller = self.candidate(
+            [
+                self.evidence("caller.py", 2, "print(total([]))"),
+                self.evidence("new_calc.py", 1, "def total(items, discount):"),
+            ],
+            title="Caller breaks on signature change",
+        )
+        pure_rename_ev = self.evidence("pure_old.py", 1, "X = 1", "old")
+        pure_rename_ev["change_kind"] = "path"
+        pure_rename = self.candidate([pure_rename_ev], title="Import path breaks on pure rename")
+
+        verified = verify_findings.verify_payload(
+            self.repo,
+            {
+                "diff": self.diff_binding(context),
+                "reviewed_files": ["new_calc.py", "pure_new.py"],
+                "findings": [renamed_direct, related_caller, pure_rename],
+            },
+            diff_context=context,
+        )
+        gl = json.loads(render_report.render_gitlab_comments(verified))
+        by_title = {d["body"].splitlines()[0]: d for d in gl["discussions"]}
+
+        direct_disc = next(v for k, v in by_title.items() if "Direct issue" in k)
+        self.assertTrue(direct_disc["inline"])
+        self.assertEqual(direct_disc["position"]["old_path"], "old_calc.py")
+        self.assertEqual(direct_disc["position"]["new_path"], "new_calc.py")
+        self.assertEqual(direct_disc["position"]["new_line"], 1)
+        self.assertEqual(direct_disc["position"]["base_sha"], base)
+        self.assertEqual(direct_disc["position"]["start_sha"], target)
+        self.assertEqual(direct_disc["position"]["head_sha"], head)
+
+        caller_disc = next(v for k, v in by_title.items() if "Caller breaks" in k)
+        self.assertTrue(caller_disc["inline"])
+        self.assertEqual(caller_disc["position"]["old_path"], "old_calc.py")
+        self.assertEqual(caller_disc["position"]["new_path"], "new_calc.py")
+        self.assertEqual(caller_disc["position"]["new_line"], 1)
+        self.assertEqual(caller_disc["affected_file"], "caller.py")
+        self.assertEqual(caller_disc["affected_line"], 2)
+        self.assertIn("`caller.py:2-2`", caller_disc["body"])
+
+        pure_disc = next(v for k, v in by_title.items() if "pure rename" in k)
+        self.assertFalse(pure_disc["inline"])
+        self.assertNotIn("position", pure_disc)
+        self.assertEqual(pure_disc["file"], "pure_old.py")
+
+        override_gl = json.loads(render_report.render_gitlab_comments(verified, start_sha="1" * 40))
+        override_inline = [d for d in override_gl["discussions"] if d.get("inline")]
+        self.assertTrue(all(d["position"]["start_sha"] == "1" * 40 for d in override_inline))
+
+    def test_project_context_multiple_compile_commands_directory_and_qnx_v_flag(self) -> None:
+        (self.repo / "src").mkdir()
+        self.write("src/api.h", "int api(void);\n")
+        self.write("src/impl.cpp", '#include "api.h"\nint run() { return api(); }\n')
+        base = self.commit("base")
+        self.write("src/api.h", "int api(int mode);\n")
+        head = self.commit("update api")
+
+        qnx_db = self.repo / ".ci/build-qnx/compile_commands.json"
+        android_db = self.repo / ".ci/build-android/compile_commands.json"
+        qnx_db.parent.mkdir(parents=True)
+        android_db.parent.mkdir(parents=True)
+        qnx_db.write_text(json.dumps([
+            {
+                "directory": "/builds/repo/build",
+                "file": "../src/impl.cpp",
+                "command": 'qcc -V gcc_ntoaarch64le -D"__QNXNTO__=1" -I"/opt/qnx/include" ../src/impl.cpp',
+            }
+        ]), encoding="utf-8")
+        android_db.write_text(json.dumps([
+            {
+                "directory": "/builds/repo/src",
+                "file": "impl.cpp",
+                "arguments": ["clang++", "--target", "aarch64-linux-android33", "-D__ANDROID__", "impl.cpp"],
+            }
+        ]), encoding="utf-8")
+
+        diff = diff_context.build_context(self.repo, base, head, exact_base=True)
+        proj = project_context.collect_project_context(
+            self.repo, diff, external_compile_commands=[qnx_db, android_db],
+        )
+        dbs = proj["new"]["compilation_variants"]
+        self.assertIn("build-qnx/compile_commands.json", dbs)
+        self.assertIn("build-android/compile_commands.json", dbs)
+        qnx_entry = dbs["build-qnx/compile_commands.json"][0]
+        self.assertEqual(qnx_entry["file"], "src/impl.cpp")
+        self.assertIn("-Vgcc_ntoaarch64le", qnx_entry["target_flags"])
+        self.assertIn("__QNXNTO__=1", qnx_entry["defines"])
+        self.assertIn("/opt/qnx/include", qnx_entry["include_paths"])
+        android_entry = dbs["build-android/compile_commands.json"][0]
+        self.assertEqual(android_entry["file"], "src/impl.cpp")
+        self.assertIn("aarch64-linux-android33", android_entry["target_flags"])
+
+    def test_extract_file_patch_preserves_utf8_boundaries_and_large_security_triage(self) -> None:
+        self.write("auth_big.py", "# 初始版本\n")
+        base = self.commit("base")
+        self.write(
+            "auth_big.py",
+            "def verify_jwt(token):\n    return bool(token)\n"
+            + "".join(f"# 中文权限校验说明行 {i:05d}：验证租户边界\n" for i in range(4000)),
+        )
+        head = self.commit("large utf8 security diff")
+        context = diff_context.build_context(self.repo, base, head, exact_base=True)
+        self.assertEqual(context["files"][0]["skipped"], "patch_too_large")
+        self.assertTrue(context["triage"]["adversarial_recommended"])
+
+        assembled: list[str] = []
+        offset = 0
+        for _ in range(30):
+            chunk = diff_context.extract_file_patch(
+                self.repo, base, head, "auth_big.py", exact_base=True, offset=offset, max_bytes=101,
+            )
+            self.assertNotIn("\ufffd", chunk["patch"])
+            assembled.append(chunk["patch"])
+            if not chunk["has_more"]:
+                break
+            offset = chunk["next_offset"]
+        full_prefix = diff_context.extract_file_patch(
+            self.repo, base, head, "auth_big.py", exact_base=True, offset=0, max_bytes=offset + 101,
+        )["patch"]
+        self.assertTrue(full_prefix.startswith("".join(assembled)))
+
+    def test_uncertain_allows_low_confidence_and_uppercase_dismissed_preexisting(self) -> None:
+        self.write("svc.py", "def run(x):\n    return x\n")
+        self.write("guard.py", "def check(x):\n    assert x > 0\n")
+        base = self.commit("base")
+        self.write("svc.py", "def run(x):\n    return x * 2\n")
+        head = self.commit("update svc")
+        context = diff_context.build_context(self.repo, base, head, exact_base=True)
+
+        low_conf_uncertain = self.candidate(
+            [self.evidence("svc.py", 2, "    return x * 2")],
+            disposition="uncertain",
+            confidence=0.45,
+            open_question="Whether caller expects overflow checks.",
+        )
+        preexisting_dismissed = self.candidate(
+            [self.evidence("svc.py", 2, "    return x * 2")],
+            attribution="preexisting",
+            disposition="DISMISSED",
+            defense={
+                "reason": "Guarded upstream.",
+                "counter_evidence": [self.evidence("guard.py", 2, "    assert x > 0")],
+            },
+        )
+        verified = verify_findings.verify_payload(
+            self.repo,
+            {
+                "diff": self.diff_binding(context),
+                "reviewed_files": ["svc.py"],
+                "findings": [low_conf_uncertain, preexisting_dismissed],
+            },
+            min_confidence=0.6,
+            diff_context=context,
+        )
+        self.assertEqual(verified["stats"]["uncertain_count"], 1)
+        self.assertEqual(verified["stats"]["dismissed_count"], 1)
+        self.assertEqual(verified["stats"]["rejected_count"], 0)
+        self.assertEqual(verified["stats"]["preexisting_count"], 0)
+
+    def test_full_mode_discovers_scoped_and_nested_standards(self) -> None:
+        (self.repo / "services/billing/sub").mkdir(parents=True)
+        (self.repo / "services/other").mkdir(parents=True)
+        self.write("AGENTS.md", "root\n")
+        self.write("services/AGENTS.md", "services\n")
+        self.write("services/billing/AGENTS.md", "billing\n")
+        self.write("services/billing/sub/.clang-tidy", "Checks: '*'\n")
+        self.write("services/other/AGENTS.md", "other\n")
+        self.write("services/billing/app.py", "def bill():\n    return 1\n")
+        self.commit("init")
+
+        prep = subprocess.run(
+            [
+                sys.executable, str(SCRIPTS / "review_cli.py"), "prepare",
+                "--repo", str(self.repo), "--mode", "full",
+                "--scope", "services/billing", "--out-dir", ".review",
+            ],
+            cwd=self.repo, capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(prep.returncode, 0, prep.stderr)
+        summary = json.loads(prep.stdout)
+        cands = summary["standards_candidates"]
+        self.assertIn("AGENTS.md", cands)
+        self.assertIn("services/AGENTS.md", cands)
+        self.assertIn("services/billing/AGENTS.md", cands)
+        self.assertIn("services/billing/sub/.clang-tidy", cands)
+        self.assertNotIn("services/other/AGENTS.md", cands)

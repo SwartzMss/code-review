@@ -58,7 +58,7 @@ def discover_base_standards(
     *,
     limit: int = 20,
 ) -> list[str]:
-    """Locate repository-root and ancestor-directory project standard files."""
+    """Locate repository-root, ancestor-directory, and (in full mode) scoped project standard files."""
     if base_commit:
         tree = [
             p
@@ -76,14 +76,31 @@ def discover_base_standards(
                 tree.append(rel)
 
     ancestor_dirs = {PurePosixPath(".")}
+    normalized_scopes: list[str] = []
     for path in changed_paths:
-        if path:
-            ancestor_dirs.update(PurePosixPath(path).parents)
+        norm = path.replace("\\", "/").strip("/")
+        if not norm or norm == ".":
+            if base_commit is None:
+                normalized_scopes.append(".")
+            continue
+        p = PurePosixPath(norm)
+        ancestor_dirs.update(p.parents)
+        if base_commit is None:
+            ancestor_dirs.add(p)
+            normalized_scopes.append(norm)
 
-    matches = [
-        p
-        for p in tree
-        if PurePosixPath(p).name in STANDARD_FILE_NAMES and PurePosixPath(p).parent in ancestor_dirs
-    ]
+    def _matches(rel: str) -> bool:
+        posix = PurePosixPath(rel)
+        if posix.name not in STANDARD_FILE_NAMES:
+            return False
+        if posix.parent in ancestor_dirs:
+            return True
+        if base_commit is None:
+            if not normalized_scopes or "." in normalized_scopes:
+                return True
+            return any(rel == s or rel.startswith(s + "/") for s in normalized_scopes)
+        return False
+
+    matches = [p for p in tree if _matches(p)]
     matches.sort(key=lambda p: (len(PurePosixPath(p).parts), p))
     return matches[:limit]

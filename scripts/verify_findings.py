@@ -31,6 +31,7 @@ from review_core.coverage import (
     summarize_diff_coverage,
     verify_platform_coverage,
     verify_reviewed_standards,
+    verify_static_diff_binding,
 )
 from review_core.evidence import (
     DiffEvidence,
@@ -78,6 +79,7 @@ def verify_payload(
         raise ValueError("Use --diff-context for diff mode, or omit it for full mode.")
 
     diff_summary = summarize_diff_coverage(diff_context, meta) if diff_context is not None else None
+    verify_static_diff_binding(static_data, diff_context)
     platform_coverage = []
     if diff_context is not None:
         platform_coverage = verify_platform_coverage(meta.get("platform_coverage", []), diff_context["head"])
@@ -108,20 +110,19 @@ def verify_payload(
 
         attribution = item.get("attribution", "introduced")
         disposition = item.get("disposition")
+        disp = str(disposition).lower() if disposition is not None else None
 
-        if diff and attribution == "preexisting" and disposition != "dismissed":
+        if diff and attribution == "preexisting" and disp != "dismissed":
             preexisting += 1
             continue
 
-        if disposition is not None and str(disposition).lower() not in VALID_DISPOSITIONS:
+        if disp is not None and disp not in VALID_DISPOSITIONS:
             rejected.append({
                 "title": str(item.get("title", "")),
                 "reason": "invalid_disposition",
                 "detail": f"Unsupported disposition: {disposition}",
             })
             continue
-
-        disp = str(disposition).lower() if disposition is not None else None
 
         if disp == "dismissed":
             ok, err = validate_finding(
@@ -138,7 +139,7 @@ def verify_payload(
 
         if disp == "uncertain" or attribution == "uncertain":
             ok, err = validate_finding(
-                repo, item, min_confidence=min_confidence, diff=diff,
+                repo, item, min_confidence=0.0, diff=diff,
                 require_diff_anchor=bool(diff), require_defense=False,
             )
             if ok is not None:
@@ -298,6 +299,7 @@ __all__ = [
     "verify_pinned_diff",
     "verify_platform_coverage",
     "verify_reviewed_standards",
+    "verify_static_diff_binding",
 ]
 
 if __name__ == "__main__":

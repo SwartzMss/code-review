@@ -50,8 +50,14 @@ def summarize_diff_coverage(context: dict[str, Any], candidates: dict[str, Any])
     else:
         status = "unreviewed"
 
-    return {
+    renames = [
+        {"old_path": item["old_path"], "new_path": item["new_path"]}
+        for item in files
+        if item.get("status") == "R" and item.get("old_path") and item.get("new_path")
+    ]
+    summary: dict[str, Any] = {
         **identity,
+        "target": context.get("target", context["base"]),
         "file_count": len(files),
         "additions": context["additions"],
         "deletions": context["deletions"],
@@ -64,6 +70,9 @@ def summarize_diff_coverage(context: dict[str, Any], candidates: dict[str, Any])
             "unreviewed_count": len(unreviewed),
         },
     }
+    if renames:
+        summary["renames"] = renames
+    return summary
 
 
 def verify_reviewed_standards(
@@ -87,8 +96,9 @@ def verify_reviewed_standards(
                 is_file = False
         else:
             try:
-                resolved = (repo / file).resolve()
-                is_file = resolved.is_relative_to(repo) and resolved.is_file()
+                repo_root = repo.resolve()
+                resolved = (repo_root / file).resolve()
+                is_file = resolved.is_relative_to(repo_root) and resolved.is_file()
             except (OSError, RuntimeError, ValueError):
                 is_file = False
         if not is_file:
@@ -142,6 +152,20 @@ def verify_platform_coverage(raw: Any, head: str) -> list[dict[str, Any]]:
     return coverage
 
 
+def verify_static_diff_binding(
+    static_data: dict[str, Any] | None,
+    diff_context: dict[str, Any] | None,
+) -> None:
+    if not isinstance(static_data, dict) or diff_context is None:
+        return
+    static_diff_id = static_data.get("diff_id")
+    if static_diff_id is not None and static_diff_id != diff_context.get("diff_id"):
+        raise ValueError(
+            "Static analysis output does not match the diff context's diff_id. "
+            "Re-import or re-run static analysis for this diff."
+        )
+
+
 def find_unaddressed_static_in_diff(
     static_data: dict[str, Any] | None,
     diff_context: dict[str, Any] | None,
@@ -149,6 +173,7 @@ def find_unaddressed_static_in_diff(
 ) -> list[dict[str, Any]]:
     if not isinstance(static_data, dict) or diff_context is None:
         return []
+    verify_static_diff_binding(static_data, diff_context)
     issues = static_data.get("issues") or []
     if not isinstance(issues, list):
         return []
@@ -164,17 +189,18 @@ def find_unaddressed_static_in_diff(
             if ev.get("side", "new") == "new":
                 covered_spans.append((ev["file"], ev["start_line"], ev["end_line"]))
 
+    static_bound = static_data.get("diff_id") == diff_context.get("diff_id")
     unaddressed: list[dict[str, Any]] = []
     for issue in issues:
         if not isinstance(issue, dict):
             continue
         sev = str(issue.get("severity") or "").lower()
-        if sev not in {"high", "error"}:
+        if sev not in {"critical", "high", "error"}:
             continue
         fpath = issue.get("file", "")
         line = int(issue.get("line") or 1)
         end_line = int(issue.get("end_line") or line)
-        in_diff = issue.get("in_diff")
+        in_diff = issue.get("in_diff") if static_bound else None
         if in_diff is None:
             entry = by_new_path.get(fpath)
             in_diff = bool(entry and any(line <= end and start <= end_line for start, end in entry.get("new_ranges") or []))

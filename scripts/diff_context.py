@@ -171,7 +171,8 @@ def summarize_triage(files: list[dict[str, Any]]) -> dict[str, Any]:
     else:
         risk_level = "low"
 
-    adversarial_recommended = bool(triggers) and bool(reviewable)
+    has_code_target = any(f.get("skipped") not in {"binary", "submodule"} for f in non_test)
+    adversarial_recommended = bool(triggers) and has_code_target
     if adversarial_recommended:
         rules.add("references/adversarial-review.md")
 
@@ -217,7 +218,14 @@ def extract_file_patch(
         *DIFF_OPTIONS, base_commit, head_commit, "--", *pathspecs,
     )
     total_bytes = len(patch_bytes)
-    chunk = patch_bytes[offset : offset + max_bytes]
+    end = min(offset + max_bytes, total_bytes)
+    if end < total_bytes and end > offset:
+        aligned = end
+        while aligned > offset and (patch_bytes[aligned] & 0xC0) == 0x80:
+            aligned -= 1
+        if aligned > offset:
+            end = aligned
+    chunk = patch_bytes[offset:end]
     return {
         "base": base_commit,
         "head": head_commit,

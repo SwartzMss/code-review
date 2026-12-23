@@ -335,7 +335,8 @@ def render_sarif(data: dict[str, Any]) -> str:
             res["properties"]["defense"] = f["defense"]
         if f.get("diff_scope"):
             res["properties"]["diffScope"] = f["diff_scope"]
-            res["properties"]["changeReason"] = f["change_reason"]
+            if f.get("change_reason"):
+                res["properties"]["changeReason"] = f["change_reason"]
         if related_locations:
             res["relatedLocations"] = related_locations
         results.append(res)
@@ -389,11 +390,27 @@ def render_sarif(data: dict[str, Any]) -> str:
     return json.dumps(sarif, ensure_ascii=False, indent=2) + "\n"
 
 
-def render_gitlab_comments(data: dict[str, Any]) -> str:
+def render_gitlab_comments(data: dict[str, Any], *, start_sha: str | None = None) -> str:
     """Render verified findings and uncertain items as GitLab MR discussion JSON payloads."""
     diff = data.get("diff") or {}
-    discussions: list[dict[str, Any]] = []
+    renames = diff.get("renames") or []
+    old_by_new = {
+        r["new_path"]: r["old_path"]
+        for r in renames
+        if isinstance(r, dict) and r.get("old_path") and r.get("new_path")
+    }
+    new_by_old = {
+        r["old_path"]: r["new_path"]
+        for r in renames
+        if isinstance(r, dict) and r.get("old_path") and r.get("new_path")
+    }
 
+    def resolve_paths(path: str, side: str) -> tuple[str, str]:
+        if side == "old":
+            return path, new_by_old.get(path, path)
+        return old_by_new.get(path, path), path
+
+    discussions: list[dict[str, Any]] = []
     items = [
         *((f, False) for f in (data.get("findings") or [])),
         *((f, True) for f in (data.get("uncertain_findings") or [])),
@@ -403,6 +420,20 @@ def render_gitlab_comments(data: dict[str, Any]) -> str:
         if not evidence:
             continue
         primary = evidence[0]
+        has_diff = bool(diff.get("base") and diff.get("head"))
+
+        anchor: dict[str, Any] | None = None
+        anchored_on_related = False
+        if has_diff:
+            if primary.get("in_diff", True):
+                anchor = primary
+            else:
+                for ev in evidence[1:]:
+                    if ev.get("in_diff"):
+                        anchor = ev
+                        anchored_on_related = True
+                        break
+
         badge = SEVERITY_BADGE.get(f.get("severity", "medium"), "MEDIUM")
         prefix = "[待确认] " if is_uncertain else ""
         body_lines = [
@@ -411,6 +442,8 @@ def render_gitlab_comments(data: dict[str, Any]) -> str:
             f"- **根因**: {f['description']}",
             f"- **触发路径**: {f['trigger_path']}",
         ]
+        if anchored_on_related:
+            body_lines.append(f"- **受影响位置**: `{primary['file']}:{primary['start_line']}-{primary['end_line']}`")
         if f.get("change_reason"):
             body_lines.append(f"- **改动归因**: {f['change_reason']}")
         if f.get("open_question"):
@@ -427,22 +460,29 @@ def render_gitlab_comments(data: dict[str, Any]) -> str:
             "disposition": f.get("disposition", "uncertain" if is_uncertain else "confirmed"),
             "fingerprint": f.get("fingerprint"),
         }
-        if diff.get("base") and diff.get("head"):
-            side = primary.get("side", "new")
+        if has_diff and anchor is not None:
+            side = anchor.get("side", "new")
+            old_path, new_path = resolve_paths(anchor["file"], side)
             position: dict[str, Any] = {
                 "position_type": "text",
                 "base_sha": diff["base"],
-                "start_sha": diff["base"],
+                "start_sha": start_sha or diff.get("target") or diff["base"],
                 "head_sha": diff["head"],
+                "old_path": old_path,
+                "new_path": new_path,
             }
             if side == "old":
-                position["old_path"] = primary["file"]
-                position["old_line"] = primary["start_line"]
+                position["old_line"] = anchor["start_line"]
             else:
-                position["new_path"] = primary["file"]
-                position["new_line"] = primary["start_line"]
+                position["new_line"] = anchor["start_line"]
+            payload["inline"] = True
             payload["position"] = position
+            if anchored_on_related:
+                payload["affected_file"] = primary["file"]
+                payload["affected_line"] = primary["start_line"]
         else:
+            if has_diff:
+                payload["inline"] = False
             payload["file"] = primary["file"]
             payload["line"] = primary["start_line"]
         discussions.append(payload)
@@ -459,6 +499,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Render verified review findings to Markdown, SARIF 2.1.0, or GitLab MR comments.")
     parser.add_argument("--input", required=True, help="Path to verified findings JSON")
     parser.add_argument("--format", choices=["markdown", "sarif", "gitlab-comments"], default="markdown")
+    parser.add_argument("--start-sha", help="Optional GitLab diff_refs.start_sha override for gitlab-comments format")
     parser.add_argument("--out", help="Write output to file instead of stdout")
     args = parser.parse_args(argv)
 
@@ -468,7 +509,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.format == "sarif":
         rendered = render_sarif(data)
     else:
-        rendered = render_gitlab_comments(data)
+        rendered = render_gitlab_comments(data, start_sha=args.start_sha)
 
     if args.out:
         out_path = Path(args.out)

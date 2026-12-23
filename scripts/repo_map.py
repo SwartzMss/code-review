@@ -103,7 +103,8 @@ def should_ignore_relpath(rel_posix: str) -> bool:
     return any(fnmatch.fnmatch(name, pat) for pat in IGNORE_FILE_PATTERNS)
 
 
-def list_repo_files(repo: Path, max_files: int) -> list[str]:
+def list_repo_files(repo: Path, max_files: int, scopes: list[str] | None = None) -> list[str]:
+    active_scopes = [s for s in (scopes or []) if s.replace("\\", "/").strip("/") not in ("", ".")]
     files: list[str] = []
     if (repo / ".git").exists():
         try:
@@ -124,24 +125,50 @@ def list_repo_files(repo: Path, max_files: int) -> list[str]:
                     full = repo / rel
                     if full.is_file():
                         files.append(rel)
-                return sorted(set(files))[:max_files]
+                unique = sorted(set(files))
+                if active_scopes:
+                    unique.sort(key=lambda rel: (not matches_scope(rel, active_scopes), rel))
+                return unique[:max_files]
         except (OSError, subprocess.SubprocessError):
             pass
 
-    for root, dirs, filenames in os.walk(repo):
-        dirs[:] = sorted(d for d in dirs if d not in IGNORE_DIRS)
-        root_path = Path(root)
-        for fname in sorted(filenames):
-            full = root_path / fname
-            if not full.is_file():
-                continue
-            rel = full.relative_to(repo).as_posix()
-            if should_ignore_relpath(rel):
-                continue
-            files.append(rel)
+    repo_root = repo.resolve()
+    seen: set[str] = set()
+
+    def _walk_dir(start: Path) -> None:
+        if not start.exists():
+            return
+        if start.is_file():
+            rel = start.relative_to(repo_root).as_posix()
+            if rel not in seen and not should_ignore_relpath(rel):
+                seen.add(rel)
+                files.append(rel)
+            return
+        for root, dirs, filenames in os.walk(start):
+            dirs[:] = sorted(d for d in dirs if d not in IGNORE_DIRS)
+            root_path = Path(root)
+            for fname in sorted(filenames):
+                full = root_path / fname
+                if not full.is_file():
+                    continue
+                rel = full.relative_to(repo_root).as_posix()
+                if rel in seen or should_ignore_relpath(rel):
+                    continue
+                seen.add(rel)
+                files.append(rel)
+                if len(files) >= max_files:
+                    return
+
+    if active_scopes:
+        for raw_scope in active_scopes:
+            norm = raw_scope.replace("\\", "/").strip("/")
+            candidate = (repo_root / norm).resolve()
+            if candidate.is_relative_to(repo_root):
+                _walk_dir(candidate)
             if len(files) >= max_files:
-                return files
-    return files
+                return files[:max_files]
+    _walk_dir(repo_root)
+    return files[:max_files]
 
 
 def get_git_churn(repo: Path, limit_commits: int = 200) -> Counter[str]:
@@ -247,8 +274,8 @@ def resolve_python_import(importer: str, raw: str, all_files: set[str], module_i
 def resolve_js_import(importer: str, raw: str, all_files: set[str]) -> str | None:
     if not raw.startswith("."):
         return None
-    base_dir = Path(importer).parent
-    joined = os.path.normpath((base_dir / raw).as_posix()).replace("\\", "/")
+    base_dir = posixpath.dirname(importer)
+    joined = posixpath.normpath(posixpath.join(base_dir, raw))
     candidates = [joined]
     for ext in (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"):
         candidates.append(f"{joined}{ext}")
@@ -364,7 +391,7 @@ def matches_scope(rel: str, scopes: list[str]) -> bool:
 
 
 def analyze_repo(repo: Path, scopes: list[str], max_files: int, max_file_bytes: int) -> dict[str, Any]:
-    listed = list_repo_files(repo, max_files=max_files + 1)
+    listed = list_repo_files(repo, max_files=max_files + 1, scopes=scopes)
     all_files = listed[:max_files]
     all_file_set = set(all_files)
     py_index = build_python_module_index(all_files)
@@ -406,7 +433,7 @@ def analyze_repo(repo: Path, scopes: list[str], max_files: int, max_file_bytes: 
                 text = full.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 text = ""
-            info["lines"] = text.count("\n") + (1 if text else 0)
+            info["lines"] = len(text.splitlines())
 
             if lang == "python":
                 symbols, raw_imports = parse_python(rel, text)

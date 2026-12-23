@@ -25,22 +25,24 @@ SARIF_LEVEL_MAP = {"error": "high", "warning": "medium", "note": "low", "none": 
 def rel_posix(repo: Path, raw_path: str) -> str:
     p = Path(raw_path)
     try:
-        full = p.resolve() if p.is_absolute() else (repo / p).resolve()
-        if full.is_relative_to(repo):
-            return full.relative_to(repo).as_posix()
+        repo_root = repo.resolve()
+        full = p.resolve() if p.is_absolute() else (repo_root / p).resolve()
+        if full.is_relative_to(repo_root):
+            return full.relative_to(repo_root).as_posix()
     except OSError:
         pass
     return raw_path.replace("\\", "/")
 
 
 def safe_file_list(repo: Path, files: list[str]) -> list[str]:
+    repo_root = repo.resolve()
     cleaned: list[str] = []
     for raw in files:
         if raw.startswith("-"):
             continue
-        full = (repo / raw).resolve()
-        if full.is_file() and full.is_relative_to(repo):
-            cleaned.append(full.relative_to(repo).as_posix())
+        full = (repo_root / raw).resolve()
+        if full.is_file() and full.is_relative_to(repo_root):
+            cleaned.append(full.relative_to(repo_root).as_posix())
     return cleaned
 
 
@@ -418,3 +420,25 @@ def import_sarif(
         "total_issues": len(issues),
     }
     return annotate_diff_overlap(result, diff_context)
+
+
+def merge_static_results(
+    repo: Path,
+    results: list[dict[str, Any]],
+    diff_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    tools: list[dict[str, Any]] = []
+    issues: list[dict[str, Any]] = []
+    files_filter: set[str] = set()
+    for part in results:
+        tools.extend(part.get("tools") or [])
+        issues.extend(part.get("issues") or [])
+        files_filter.update(part.get("files_filter") or [])
+    merged = {
+        "repo": repo.as_posix(),
+        "files_filter": sorted(files_filter),
+        "tools": tools,
+        "issues": issues,
+        "total_issues": len(issues),
+    }
+    return annotate_diff_overlap(merged, diff_context)

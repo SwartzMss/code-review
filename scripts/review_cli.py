@@ -24,12 +24,24 @@ import verify_findings
 from review_core.constants import DIFF_ID_FIELDS, SKILL_VERSION
 from review_core.coverage import needs_platform_coverage
 from review_core.git_io import discover_base_standards, read_json, write_json
+from review_core.static_parsers import merge_static_results
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DIFF_CONTEXT_SCRIPT = (SCRIPT_DIR / "diff_context.py").as_posix()
+REVIEW_CLI_SCRIPT = Path(__file__).resolve().as_posix()
 
 FORMAT_TARGETS = {
     "markdown": ("report.md", render_report.render_markdown),
     "sarif": ("report.sarif", render_report.render_sarif),
     "gitlab-comments": ("gitlab-comments.json", render_report.render_gitlab_comments),
 }
+
+
+def _unlink_if_exists(path: Path) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
 
 
 def build_diff_template(
@@ -109,7 +121,7 @@ def render_diff_brief(
             if item["skipped"] == "patch_too_large":
                 old_arg = f' --old-path "{item["old_path"]}"' if item.get("old_path") and item["old_path"] != path else ""
                 lines.append(
-                    f"  - 分片读取命令: `python scripts/diff_context.py --repo <REPO> --base {diff['base']} --head {diff['head']} --exact-base --extract-patch \"{path}\"{old_arg} --offset 0 --max-bytes 65536`"
+                    f"  - 分片读取命令: `python \"{DIFF_CONTEXT_SCRIPT}\" --repo <REPO> --base {diff['base']} --head {diff['head']} --exact-base --extract-patch \"{path}\"{old_arg} --offset 0 --max-bytes 65536`"
                 )
 
     lines.extend(["", "## 基准提交中的候选项目规范", ""])
@@ -138,7 +150,7 @@ def render_diff_brief(
     if isinstance(static_data, dict):
         high_in_diff = [
             i for i in (static_data.get("issues") or [])
-            if i.get("in_diff") and str(i.get("severity") or "").lower() in {"high", "error"}
+            if i.get("in_diff") and str(i.get("severity") or "").lower() in {"critical", "high", "error"}
         ]
         lines.extend([
             "",
@@ -154,7 +166,7 @@ def render_diff_brief(
         "## 下一步",
         "",
         f"1. 基于 `{out_dir.as_posix()}/candidates.template.json` 审查并写入 `{out_dir.as_posix()}/candidates.json`。",
-        f"2. 运行 `python scripts/review_cli.py finalize --repo <REPO> --dir \"{out_dir.as_posix()}\"` 生成全部校验报告。",
+        f"2. 运行 `python \"{REVIEW_CLI_SCRIPT}\" finalize --repo <REPO> --dir \"{out_dir.as_posix()}\"` 生成全部校验报告。",
     ])
     return "\n".join(lines) + "\n"
 
@@ -184,7 +196,7 @@ def render_full_brief(
         "## 下一步",
         "",
         f"1. 结合 `{out_dir.as_posix()}/repo-map.md` 与 `{out_dir.as_posix()}/candidates.template.json` 审查并写入 `{out_dir.as_posix()}/candidates.json`。",
-        f"2. 运行 `python scripts/review_cli.py finalize --repo <REPO> --dir \"{out_dir.as_posix()}\"` 生成校验报告。",
+        f"2. 运行 `python \"{REVIEW_CLI_SCRIPT}\" finalize --repo <REPO> --dir \"{out_dir.as_posix()}\"` 生成校验报告。",
     ])
     return "\n".join(lines) + "\n"
 
@@ -219,6 +231,8 @@ def prepare_review(
         diff_path = out_dir / "diff.json"
         write_json(diff_path, diff)
         artifacts["diff"] = diff_path.as_posix()
+        _unlink_if_exists(out_dir / "repo-map.json")
+        _unlink_if_exists(out_dir / "repo-map.md")
 
         changed_paths = [
             p
@@ -229,28 +243,37 @@ def prepare_review(
         standards = discover_base_standards(repo, diff["base"], changed_paths)
 
         proj = None
+        proj_path = out_dir / "project-context.json"
         if needs_platform_coverage(diff) or compile_commands:
             proj = project_context.collect_project_context(
                 repo, diff, limit=limit, include_depth=include_depth,
                 external_compile_commands=compile_commands,
             )
-            proj_path = out_dir / "project-context.json"
             write_json(proj_path, proj)
             artifacts["project_context"] = proj_path.as_posix()
+        else:
+            _unlink_if_exists(proj_path)
 
-        static_data = None
+        static_parts: list[dict[str, Any]] = []
         if sarif_reports:
-            static_data = run_static.import_sarif(
+            static_parts.append(run_static.import_sarif(
                 repo, sarif_reports, [], strip_prefixes=strip_prefixes, diff_context=diff,
-            )
-        elif run_static_analyzers:
-            static_data = run_static.run_analyzers(
+            ))
+        if run_static_analyzers:
+            static_parts.append(run_static.run_analyzers(
                 repo, files=[], timeout=timeout, semgrep_config=semgrep_config, diff_context=diff,
-            )
+            ))
+        static_data = None
+        static_path = out_dir / "static.json"
+        if len(static_parts) == 1:
+            static_data = static_parts[0]
+        elif len(static_parts) > 1:
+            static_data = merge_static_results(repo, static_parts, diff_context=diff)
         if static_data is not None:
-            static_path = out_dir / "static.json"
             write_json(static_path, static_data)
             artifacts["static"] = static_path.as_posix()
+        else:
+            _unlink_if_exists(static_path)
 
         template = build_diff_template(diff, proj)
         template_path = out_dir / "candidates.template.json"
@@ -264,7 +287,7 @@ def prepare_review(
         high_static_in_diff = sum(
             1
             for issue in ((static_data or {}).get("issues") or [])
-            if issue.get("in_diff") and str(issue.get("severity") or "").lower() in {"high", "error"}
+            if issue.get("in_diff") and str(issue.get("severity") or "").lower() in {"critical", "high", "error"}
         )
         return {
             "version": SKILL_VERSION,
@@ -279,6 +302,8 @@ def prepare_review(
         }
 
     # full mode
+    _unlink_if_exists(out_dir / "diff.json")
+    _unlink_if_exists(out_dir / "project-context.json")
     rmap = repo_map.analyze_repo(repo, scopes=scopes or [], max_files=max_files, max_file_bytes=max_file_bytes)
     rmap_json = out_dir / "repo-map.json"
     rmap_md = out_dir / "repo-map.md"
@@ -288,15 +313,22 @@ def prepare_review(
     artifacts["repo_map_md"] = rmap_md.as_posix()
 
     standards = discover_base_standards(repo, None, scopes or [])
-    static_data = None
+    static_parts_full: list[dict[str, Any]] = []
     if sarif_reports:
-        static_data = run_static.import_sarif(repo, sarif_reports, [], strip_prefixes=strip_prefixes)
-    elif run_static_analyzers:
-        static_data = run_static.run_analyzers(repo, files=[], timeout=timeout, semgrep_config=semgrep_config)
+        static_parts_full.append(run_static.import_sarif(repo, sarif_reports, [], strip_prefixes=strip_prefixes))
+    if run_static_analyzers:
+        static_parts_full.append(run_static.run_analyzers(repo, files=[], timeout=timeout, semgrep_config=semgrep_config))
+    static_data = None
+    static_path = out_dir / "static.json"
+    if len(static_parts_full) == 1:
+        static_data = static_parts_full[0]
+    elif len(static_parts_full) > 1:
+        static_data = merge_static_results(repo, static_parts_full)
     if static_data is not None:
-        static_path = out_dir / "static.json"
         write_json(static_path, static_data)
         artifacts["static"] = static_path.as_posix()
+    else:
+        _unlink_if_exists(static_path)
 
     template = {
         "mode": "full",
@@ -336,6 +368,7 @@ def finalize_review(
     static_path: Path | None = None,
     min_confidence: float = 0.6,
     formats: list[str] | None = None,
+    start_sha: str | None = None,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     input_path = candidates_path or (out_dir / "candidates.json")
@@ -370,7 +403,12 @@ def finalize_review(
             raise ValueError(f"Unsupported report format: {fmt}")
         filename, renderer = FORMAT_TARGETS[fmt]
         target = out_dir / filename
-        target.write_text(renderer(verified), encoding="utf-8")
+        rendered = (
+            render_report.render_gitlab_comments(verified, start_sha=start_sha)
+            if fmt == "gitlab-comments"
+            else renderer(verified)
+        )
+        target.write_text(rendered, encoding="utf-8")
         artifacts[fmt] = target.as_posix()
 
     summary: dict[str, Any] = {
@@ -428,6 +466,7 @@ def main(argv: list[str] | None = None) -> int:
     p_fin.add_argument("--diff-context", type=Path, help="Diff context JSON (default: auto-detect <dir>/diff.json)")
     p_fin.add_argument("--static", type=Path, help="Static JSON (default: auto-detect <dir>/static.json)")
     p_fin.add_argument("--min-confidence", type=float, default=0.6)
+    p_fin.add_argument("--start-sha", help="Optional GitLab diff_refs.start_sha override for gitlab-comments.json")
     p_fin.add_argument("--formats", type=parse_formats, default=["markdown", "sarif", "gitlab-comments"],
                        help="Comma-separated output formats (default: markdown,sarif,gitlab-comments)")
 
@@ -471,6 +510,7 @@ def main(argv: list[str] | None = None) -> int:
                 static_path=args.static,
                 min_confidence=args.min_confidence,
                 formats=args.formats,
+                start_sha=args.start_sha,
             )
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"error: {exc}", file=sys.stderr)

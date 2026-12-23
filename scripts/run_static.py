@@ -21,6 +21,7 @@ from review_core.static_parsers import (
     find_local_semgrep_config,
     has_ext,
     import_sarif,
+    merge_static_results,
     normalize_sarif_path,
     parse_bandit,
     parse_cargo_check,
@@ -37,6 +38,10 @@ from review_core.static_parsers import (
 )
 
 
+CPP_EXTS = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"}
+JSON_TOOLS = {"ruff", "bandit", "eslint", "semgrep"}
+
+
 def run_analyzers(
     repo: Path,
     files: list[str],
@@ -44,21 +49,26 @@ def run_analyzers(
     semgrep_config: str | None = None,
     diff_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    scoped_mode = bool(files) or (diff_context is not None)
     effective_files = files or (
         [item["new_path"] for item in diff_context.get("files", []) if item.get("new_path")] if diff_context else []
     )
     target_files = safe_file_list(repo, effective_files)
     py_files = [f for f in target_files if f.endswith((".py", ".pyi"))]
     js_files = [f for f in target_files if Path(f).suffix.lower() in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}]
-    cpp_files = [f for f in target_files if Path(f).suffix.lower() in {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"}]
+    cpp_files = [f for f in target_files if Path(f).suffix.lower() in CPP_EXTS]
 
-    has_py = has_ext(repo, {".py", ".pyi"}, target_files)
-    has_js = has_ext(repo, {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}, target_files)
-    has_cpp = has_ext(repo, {".c", ".cc", ".cpp", ".cxx"}, target_files)
-    has_go = (repo / "go.mod").is_file() or has_ext(repo, {".go"}, target_files)
-    has_rust = (repo / "Cargo.toml").is_file()
-    has_tsconfig = (repo / "tsconfig.json").is_file()
-    resolved_semgrep_cfg = semgrep_config or find_local_semgrep_config(repo)
+    if scoped_mode and not target_files:
+        has_py = has_js = has_cpp = has_go = has_rust = has_tsconfig = False
+        resolved_semgrep_cfg = None
+    else:
+        has_py = has_ext(repo, {".py", ".pyi"}, target_files)
+        has_js = has_ext(repo, {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}, target_files)
+        has_cpp = has_ext(repo, CPP_EXTS, target_files)
+        has_go = (repo / "go.mod").is_file() or has_ext(repo, {".go"}, target_files)
+        has_rust = (repo / "Cargo.toml").is_file()
+        has_tsconfig = (repo / "tsconfig.json").is_file()
+        resolved_semgrep_cfg = semgrep_config or find_local_semgrep_config(repo)
 
     specs: list[tuple[str, str, bool, list[str], Any]] = [
         (
@@ -133,6 +143,9 @@ def run_analyzers(
     all_issues: list[dict[str, Any]] = []
 
     for name, binary, applicable, cmd, parser_fn in specs:
+        if scoped_mode and not target_files:
+            tool_reports.append({"tool": name, "status": "skipped", "reason": "no_matching_files", "issue_count": 0})
+            continue
         if not applicable:
             tool_reports.append({"tool": name, "status": "skipped", "reason": "not_applicable", "issue_count": 0})
             continue
@@ -153,6 +166,8 @@ def run_analyzers(
         resolved_cmd = [exe, *cmd[1:]]
         try:
             proc = run_cmd(resolved_cmd, cwd=repo, timeout=timeout)
+            if name in JSON_TOOLS and proc.returncode != 0 and not proc.stdout.strip() and proc.stderr.strip():
+                raise ValueError(proc.stderr.strip().splitlines()[0])
             parsed = parser_fn(proc)
             if target_files:
                 allowed = set(target_files)
@@ -233,6 +248,7 @@ __all__ = [
     "has_ext",
     "import_sarif",
     "main",
+    "merge_static_results",
     "normalize_sarif_path",
     "parse_bandit",
     "parse_cargo_check",

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
@@ -94,6 +96,22 @@ class TestRepoMap(unittest.TestCase):
             units = {u["name"]: u for u in data["review_units"]}
             self.assertIn("include/codec.hpp", units["src"]["context_files"])
             self.assertIn("src/main.cpp", units["include"]["context_files"])
+
+    def test_scope_prioritized_before_max_files_limit_and_exact_line_count(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "aaa").mkdir()
+            (root / "zzz").mkdir()
+            (root / "aaa/a1.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "aaa/a2.py").write_text("x = 2\n", encoding="utf-8")
+            (root / "aaa/a3.py").write_text("x = 3\n", encoding="utf-8")
+            (root / "zzz/target.py").write_text("def run():\n    return 42\n", encoding="utf-8")
+
+            data = repo_map.analyze_repo(root, scopes=["zzz"], max_files=2, max_file_bytes=100_000)
+            self.assertEqual(data["stats"]["scoped_code_files"], 1)
+            self.assertEqual(data["review_units"][0]["files"], ["zzz/target.py"])
+            self.assertEqual(data["review_units"][0]["total_lines"], 2)
+            self.assertTrue(data["stats"]["inventory_truncated"])
 
 
 class TestSarifImport(unittest.TestCase):
@@ -242,6 +260,20 @@ class TestVerifyFindings(unittest.TestCase):
         self.assertEqual(result["stats"]["verified_count"], 2)
         self.assertEqual(result["stats"]["duplicate_count"], 0)
 
+    def test_full_mode_single_line_substring_snippet_matches(self) -> None:
+        f = self._base_finding(
+            evidence=[{
+                "file": "src/api.py",
+                "start_line": 2,
+                "end_line": 2,
+                "symbol": "delete_order",
+                "snippet": "db.get(order_id)",
+            }],
+        )
+        result = verify_findings.verify_payload(Path(self._tmp.name), {"findings": [f]})
+        self.assertEqual(result["stats"]["verified_count"], 1)
+        self.assertEqual(result["stats"]["rejected_count"], 0)
+
 
 class TestRenderReport(unittest.TestCase):
     def test_markdown_and_sarif_output(self) -> None:
@@ -331,6 +363,33 @@ class TestRunStaticParsers(unittest.TestCase):
             res = run_static.run_analyzers(Path(tmp).resolve(), files=[], timeout=5)
             self.assertEqual(res["total_issues"], 0)
             self.assertTrue(all(t["status"] == "skipped" for t in res["tools"]))
+
+    def test_header_only_delete_only_diff_and_tool_error_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "app.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "api.h").write_text("int f(void);\n", encoding="utf-8")
+
+            # Delete-only diff must not fall back to scanning the whole repo.
+            delete_only = {"diff_id": "d1", "files": [{"old_path": "gone.py", "new_path": None, "new_ranges": []}]}
+            res = run_static.run_analyzers(root, files=[], timeout=5, diff_context=delete_only)
+            self.assertTrue(all(t["status"] == "skipped" and t["reason"] == "no_matching_files" for t in res["tools"]))
+
+            # Header-only diff must consider cppcheck applicable.
+            header_only = {"diff_id": "d2", "files": [{"old_path": "api.h", "new_path": "api.h", "new_ranges": [[1, 1]]}]}
+            with mock.patch("run_static.shutil.which", return_value=None):
+                hdr_res = run_static.run_analyzers(root, files=[], timeout=5, diff_context=header_only)
+            cpp_status = next(t for t in hdr_res["tools"] if t["tool"] == "cppcheck")
+            self.assertEqual(cpp_status["reason"], "not_installed")
+
+            # JSON tool exiting non-zero with empty stdout and stderr error must be marked failed.
+            fake_proc = subprocess.CompletedProcess(["ruff"], returncode=2, stdout="", stderr="ruff failed: bad config\n")
+            with mock.patch("run_static.shutil.which", side_effect=lambda b: "/usr/bin/ruff" if b == "ruff" else None), \
+                 mock.patch("run_static.run_cmd", return_value=fake_proc):
+                err_res = run_static.run_analyzers(root, files=["app.py"], timeout=5)
+            ruff_status = next(t for t in err_res["tools"] if t["tool"] == "ruff")
+            self.assertEqual(ruff_status["status"], "failed")
+            self.assertIn("bad config", ruff_status["reason"])
 
 
 class TestReviewCoreSSOT(unittest.TestCase):

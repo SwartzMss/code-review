@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import posixpath
 import re
 import shlex
 import sys
+from collections import Counter
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -88,6 +90,12 @@ def collect_transitive_includes(
     return includes, transitive, relevant, truncated
 
 
+def _strip_matching_quotes(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in {'"', "'"}:
+        return token[1:-1]
+    return token
+
+
 def compilation_variants(raw: bytes, sources: set[str]) -> list[dict]:
     entries = json.loads(raw)
     if not isinstance(entries, list):
@@ -96,31 +104,53 @@ def compilation_variants(raw: bytes, sources: set[str]) -> list[dict]:
     for entry in entries:
         if not isinstance(entry, dict) or not isinstance(entry.get("file"), str):
             continue
-        file = entry["file"].replace("\\", "/").removeprefix("./")
+        raw_file = entry["file"].replace("\\", "/")
+        raw_dir = entry.get("directory")
+        if (
+            isinstance(raw_dir, str)
+            and raw_dir.strip()
+            and not raw_file.startswith("/")
+            and not re.match(r"^[A-Za-z]:/", raw_file)
+        ):
+            norm_dir = raw_dir.replace("\\", "/").rstrip("/")
+            file = posixpath.normpath(f"{norm_dir}/{raw_file}")
+        else:
+            file = posixpath.normpath(raw_file)
+        file = file.removeprefix("./")
         matches = {path for path in sources if file == path or file.endswith("/" + path)}
         if len(matches) != 1:
             continue
         argv = entry.get("arguments")
         if argv is None and isinstance(entry.get("command"), str):
-            argv = shlex.split(entry["command"], posix=False)
+            argv = [_strip_matching_quotes(tok) for tok in shlex.split(entry["command"], posix=False)]
         if not isinstance(argv, list) or not all(isinstance(arg, str) for arg in argv):
             continue
         flags: dict[str, list[str]] = {"defines": [], "include_paths": [], "target_flags": []}
-        for index, arg in enumerate(argv):
+        index = 0
+        while index < len(argv):
+            arg = argv[index]
             matched_prefix = False
+            consumed_next = False
             for prefix, key in (("-D", "defines"), ("-I", "include_paths"), ("-isystem", "include_paths"),
                                 ("--target", "target_flags"), ("-std=", "target_flags"),
                                 ("-march=", "target_flags"), ("-V", "target_flags")):
                 if arg.startswith(prefix):
-                    value = arg[len(prefix):].lstrip("=")
+                    value = _strip_matching_quotes(arg[len(prefix):].lstrip("="))
                     if not value and index + 1 < len(argv):
-                        value = argv[index + 1]
+                        value = _strip_matching_quotes(argv[index + 1])
+                        consumed_next = True
                     if value:
-                        flags[key].append(arg if prefix in {"-march=", "-V"} else value)
+                        if prefix == "-V":
+                            flags[key].append(f"-V{value}")
+                        elif prefix == "-march=":
+                            flags[key].append(f"-march={value}")
+                        else:
+                            flags[key].append(value)
                     matched_prefix = True
                     break
             if not matched_prefix and arg in EXTRA_TARGET_FLAGS:
                 flags["target_flags"].append(arg)
+            index += 2 if consumed_next else 1
         variant = {"file": next(iter(matches)), **flags}
         if variant not in variants:
             variants.append(variant)
@@ -189,8 +219,21 @@ def side_context(
             ):
                 platforms.setdefault(platform, []).append(path)
 
-    for ext_db in external_compile_commands or []:
-        label = ext_db.name
+    ext_list = list(external_compile_commands or [])
+    ext_name_counts = Counter(p.name for p in ext_list)
+    for ext_db in ext_list:
+        if ext_name_counts[ext_db.name] == 1 and ext_db.name not in databases:
+            label = ext_db.name
+        else:
+            parent_name = ext_db.parent.name
+            candidate = f"{parent_name}/{ext_db.name}" if parent_name else ext_db.as_posix()
+            if candidate in databases:
+                candidate = ext_db.as_posix()
+            label = candidate
+            suffix = 2
+            while label in databases:
+                label = f"{candidate}#{suffix}"
+                suffix += 1
         try:
             variants = compilation_variants(ext_db.read_bytes(), relevant)
             databases[label] = variants[:limit]
